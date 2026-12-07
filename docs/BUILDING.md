@@ -44,6 +44,9 @@ input they accompany, so changing a shared dependency requires updating the
 ARM lock too. Both packages include the complete offline AI models and runtimes.
 The ARM interpreter is pinned from the Arch Linux ARM build system; its package
 signature was checked against key `68B3537F39A313B3E574D06777193F152BDBE6A6`.
+The Arch Linux ARM mirrors keep only the newest build of a package, so the
+pinned copy is downloaded from an OmaRAW release instead; when the pin changes,
+verify the new package's signature and upload it there before updating the lock.
 
 ARM uses baseline ARMv8 instructions and 64 KiB ELF load alignment, compatible
 with Asahi's 16 KiB pages. The package validator checks all bundled ELF files,

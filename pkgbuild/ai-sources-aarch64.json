@@ -59,10 +59,10 @@
     },
     {
       "replaces": "python-3.14.7-1-x86_64.pkg.tar.zst",
-      "name": "python-3.14.9-1-aarch64.pkg.tar.xz",
-      "url": "https://fl.us.mirror.archlinuxarm.org/aarch64/core/python-3.14.9-1-aarch64.pkg.tar.xz",
-      "sha256": "6546b1488434619a68ea3a0b6cb16a9d578b029b120bc2c0b82491bcc273dcb8",
-      "bytes": 13635560
+      "name": "python-3.14.10-1-aarch64.pkg.tar.xz",
+      "url": "https://github.com/28allday/omaraw/releases/download/v0.1.0-beta.11/python-3.14.10-1-aarch64.pkg.tar.xz",
+      "sha256": "4bb8ee4728ff1a4fb1e40ec24d5daf368e31f58d13e0966060f2aad14bdc3099",
+      "bytes": 13730048
     }
   ]
 }
