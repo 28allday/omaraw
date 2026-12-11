@@ -205,6 +205,66 @@ int oma_engine_raster_set(int imgid, const char *path, const char *target, int i
     clear_preview_cache();
     return 0;
 }
+int oma_engine_raster_project_mask(int imgid, const uint8_t *mask, int mw, int mh, int stride,
+                                   uint8_t **out_pixels, int *out_w, int *out_h) {
+    if(!mask || mw<1 || mh<1 || mw>4096 || mh>4096 || stride<mw || !out_pixels || !out_w || !out_h) return -1;
+    *out_pixels=NULL; *out_w=0; *out_h=0;
+    oma_preview_cache *cache=prepare_geometry_preview(imgid,0);
+    if(!cache) return -1;
+    dt_dev_pixelpipe_iop_t *piece=NULL;
+    for(GList *l=cache->pipe.nodes;l;l=l->next) {
+        dt_dev_pixelpipe_iop_t *p=l->data;
+        if(!strcmp(p->module->op,"rasterfile")) { piece=p; break; }
+    }
+    if(!piece || piece->buf_in.width<1 || piece->buf_in.height<1
+       || cache->pipe.processed_width<1 || cache->pipe.processed_height<1) {
+        set_error("External raster mask module is unavailable for this image",NULL);
+        return -1;
+    }
+    const int sw=piece->buf_in.width, sh=piece->buf_in.height;
+    const int long_edge=sw>sh?sw:sh;
+    const double scale=long_edge>2048 ? 2048.0/long_edge : 1.0;
+    const int ow=(int)fmax(1.0,floor(sw*scale+0.5));
+    const int oh=(int)fmax(1.0,floor(sh*scale+0.5));
+    uint8_t *out=malloc((size_t)ow*(size_t)oh);
+    float *points=malloc((size_t)ow*2*sizeof(float));
+    if(!out || !points) { free(out); free(points); set_error("Out of memory projecting soft raster mask",NULL); return -1; }
+    int rc=0;
+    const float sx=(float)sw/(float)ow, sy=(float)sh/(float)oh;
+    const float mx=(float)mw/(float)cache->pipe.processed_width;
+    const float my=(float)mh/(float)cache->pipe.processed_height;
+    for(int y=0;y<oh;++y) {
+        const float srcy=(y+0.5f)*sy;
+        for(int x=0;x<ow;++x) { points[x*2]=(x+0.5f)*sx; points[x*2+1]=srcy; }
+        if(!dt_dev_distort_transform_plus(&cache->dev,&cache->pipe,piece->module->iop_order,
+                                          DT_DEV_TRANSFORM_DIR_FORW_EXCL,points,ow)) { rc=-1; break; }
+        uint8_t *dst=out+(size_t)y*(size_t)ow;
+        for(int x=0;x<ow;++x) {
+            const float px=points[x*2]*mx-0.5f, py=points[x*2+1]*my-0.5f;
+            if(!isfinite(px) || !isfinite(py) || px<-0.5f || py<-0.5f || px>mw-0.5f || py>mh-0.5f) {
+                dst[x]=0;
+                continue;
+            }
+            const float cx=fminf(fmaxf(px,0.f),(float)(mw-1));
+            const float cy=fminf(fmaxf(py,0.f),(float)(mh-1));
+            const int x0=(int)cx, y0=(int)cy;
+            const int x1=x0+1<mw?x0+1:x0, y1=y0+1<mh?y0+1:y0;
+            const float fx=cx-x0, fy=cy-y0;
+            const float v00=mask[(size_t)y0*(size_t)stride+(size_t)x0];
+            const float v10=mask[(size_t)y0*(size_t)stride+(size_t)x1];
+            const float v01=mask[(size_t)y1*(size_t)stride+(size_t)x0];
+            const float v11=mask[(size_t)y1*(size_t)stride+(size_t)x1];
+            const float top=v00+(v10-v00)*fx;
+            const float bot=v01+(v11-v01)*fx;
+            const float val=top+(bot-top)*fy;
+            dst[x]=(uint8_t)fminf(255.f,fmaxf(0.f,val+0.5f));
+        }
+    }
+    free(points);
+    if(rc) { free(out); set_error("Could not project AI selection into source mask coordinates",NULL); return -1; }
+    *out_pixels=out; *out_w=ow; *out_h=oh;
+    return 0;
+}
 int oma_engine_levels_set(int imgid,int channel,float black,float middle,float white) {
     if(channel<0 || channel>2 || !isfinite(black) || !isfinite(middle) || !isfinite(white)
         || black<0 || white>1 || middle-black<.00001f || white-middle<.00001f || load(imgid)) return -1;

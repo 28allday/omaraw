@@ -191,6 +191,7 @@ public:
     QObject *denoise() const;
     int editRevision() const { return m_generation.load(); }
     void addAiSelection(const QImage &mask);
+    void addAiSoftMask(const QImage &mask, const QString &target = QStringLiteral("exposure"));
     void requestAiSource(int ticket, const QString &stem);
     void requestAiRefinementSource(int ticket, const QString &path);
     void requestAiRepairSource(int ticket, const QString &stem, const QImage &mask);

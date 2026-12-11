@@ -70,6 +70,7 @@ public:
     static QImage srgb(const QImage &image);   // standard encoded float; no view
     static QImage srgb8(const QImage &image);
     static QString bundledHash();
+    static std::string qualificationCachePath(const char *tag);
 signals:
     void changed();
     void errorChanged();

@@ -309,6 +309,34 @@ class Sensor:
         return im.transpose(transpose[self.orientation]) if self.orientation in transpose else im
 
 
+def _denoise_cache_path():
+    if os.environ.get("OMARAW_NO_GPU_CACHE"):
+        return None
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "omaraw" / "denoise-gpu-qualify-v1.json"
+
+
+def _read_denoise_cache(path):
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_denoise_cache(path, data):
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 class Inference:
     def __init__(self, home, backend, sample, iso, directory, sensor="bayer"):
         entry = model_entry(sensor)
@@ -330,15 +358,10 @@ class Inference:
         options.log_severity_level = 3
         self.cpu = ort.InferenceSession(str(model), sess_options=options, providers=["CPUExecutionProvider"])
         self.session, self.notice = self.cpu, "CPU"
+        self.batch_size = 1
         if backend == "cpu":
             return
-        emit(event="progress", message="Checking GPU accuracy and speed…")
         try:
-            reference = self.run_with(self.cpu, sample)
-            times = []
-            for _ in range(2):
-                start = time.monotonic(); self.run_with(self.cpu, sample); times.append(time.monotonic()-start)
-            cpu_time = min(times)
             # ORT's Linux hardware discovery misses Apple's platform GPU.
             # This enables EP discovery; Dawn still chooses the Vulkan adapter.
             if sys.platform == "linux" and os.uname().machine == "aarch64":
@@ -348,8 +371,33 @@ class Inference:
                 except OSError:
                     pass
             import onnxruntime_ep_webgpu as gpu
-            ort.register_execution_provider_library("webgpu", gpu.get_library_path())
+            try:
+                ort.register_execution_provider_library("webgpu", gpu.get_library_path())
+            except Exception:
+                pass
             device = next(d for d in ort.get_ep_devices() if d.ep_name == gpu.get_ep_name())
+            cache_path = _denoise_cache_path()
+            cache_key = f"{ort.__version__}:{getattr(device, 'device_name', '')}:{getattr(device, 'vendor', '')}:{entry['name']}:{entry['sha256']}:{sensor}"
+            cached = _read_denoise_cache(cache_path)
+            if cache_key in cached and isinstance(cached[cache_key], dict):
+                verdict = cached[cache_key]
+                if verdict.get("prefer_gpu"):
+                    gpu_opts = ort.SessionOptions()
+                    gpu_opts.intra_op_num_threads = min(6, os.cpu_count() or 1)
+                    gpu_opts.log_severity_level = 3
+                    gpu_opts.add_provider_for_devices([device], {"ep.webgpuexecutionprovider.dawnBackendType": "Vulkan"})
+                    self.session = ort.InferenceSession(str(model), sess_options=gpu_opts, providers=None)
+                    self.notice = "Vulkan (verified against CPU)"
+                    return
+                if "notice" in verdict:
+                    self.notice = str(verdict["notice"])
+                    return
+            emit(event="progress", message="Checking GPU accuracy and speed…")
+            reference = self.run_with(self.cpu, sample)
+            times = []
+            for _ in range(2):
+                start = time.monotonic(); self.run_with(self.cpu, sample); times.append(time.monotonic()-start)
+            cpu_time = min(times)
             options.add_provider_for_devices([device], {"ep.webgpuexecutionprovider.dawnBackendType": "Vulkan"})
             options.enable_profiling = True
             options.profile_file_prefix = str(Path(directory) / "gpu-profile")
@@ -373,6 +421,8 @@ class Inference:
                 self.notice = "CPU (faster than this GPU)"
             else:
                 self.session, self.notice = session, "Vulkan (verified against CPU)"
+            cached[cache_key] = {"prefer_gpu": self.session is not self.cpu, "notice": self.notice}
+            _write_denoise_cache(cache_path, cached)
         except Exception:
             self.notice = "CPU (Vulkan unavailable)"
 
@@ -386,13 +436,30 @@ class Inference:
             raise ValueError("AI denoise returned invalid pixels.")
         return result[0].transpose(1, 2, 0)
 
+    def run_batch(self, tiles):
+        if len(tiles) == 1 or self.batch_size <= 1 or self.session is self.cpu:
+            return [self.run(t) for t in tiles]
+        try:
+            batch = np.stack([np.clip(t, 0, 1).transpose(2, 0, 1) for t in tiles], axis=0).astype(np.float32, copy=False)
+            feeds = {"input": np.ascontiguousarray(batch)}
+            if self.conditioned:
+                feeds["cond"] = np.repeat(self.condition, len(tiles), axis=0)
+            result = self.session.run(None, feeds)[0]
+            if result.shape != (len(tiles), 3, TILE, TILE) or not np.isfinite(result).all():
+                raise ValueError("AI denoise returned invalid pixels.")
+            return [result[i].transpose(1, 2, 0) for i in range(len(tiles))]
+        except Exception:
+            self.session, self.notice, self.batch_size = self.cpu, "CPU (GPU processing failed)", 1
+            emit(event="progress", message="Continuing denoise on CPU…")
+            return [self.run_with(self.cpu, t) for t in tiles]
+
     def run(self, pixels):
         try:
             return self.run_with(self.session, pixels)
         except Exception:
             if self.session is self.cpu:
                 raise
-            self.session, self.notice = self.cpu, "CPU (GPU processing failed)"
+            self.session, self.notice, self.batch_size = self.cpu, "CPU (GPU processing failed)", 1
             emit(event="progress", message="Continuing denoise on CPU…")
             return self.run_with(self.cpu, pixels)
 
@@ -417,24 +484,35 @@ def rows(sensor, inference, strength, region, progress=True):
     last_progress = time.monotonic()
     completed = 0
     total = len(range(-STEP, height, STEP)) * len(range(-STEP, width, STEP))
+    batch_size = getattr(inference, "batch_size", 1) if (inference is not None and strength) else 1
+    tx_values = list(range(-STEP, width, STEP))
     for ty in range(-STEP, height, STEP):
         origin = max(0, ty)
         y0, y1 = max(0, ty), min(ty+TILE, height)
         sy, ey = y0-ty, y1-ty
         wy = window[sy:ey]
-        for tx in range(-STEP, width, STEP):
-            camera, model = sensor.tile(top+ty, left+tx)
+        for start_i in range(0, len(tx_values), max(1, batch_size)):
+            chunk_tx = tx_values[start_i:start_i + max(1, batch_size)]
+            tiles = [sensor.tile(top+ty, left+tx) for tx in chunk_tx]
             if strength:
-                camera, residual = blended(camera, model, inference.run(model), strength)
-                camera = camera + residual @ sensor.to_camera.T
-            camera = camera * sensor.output_gain
-            x0, x1 = max(tx, 0), min(tx+TILE, width)
-            sx, ex = x0-tx, x1-tx
-            buffer[y0-origin:y1-origin, x0:x1] += camera[sy:ey, sx:ex] * wy[:, None, None] * window[None, sx:ex, None]
-            completed += 1
-            if progress and time.monotonic() - last_progress >= 5:
-                emit(event="progress", progress=completed/total, message=f"Denoising… {round(100*completed/total)}%")
-                last_progress = time.monotonic()
+                if len(tiles) > 1 and hasattr(inference, "run_batch"):
+                    predicted_list = inference.run_batch([m for _, m in tiles])
+                else:
+                    predicted_list = [inference.run(m) for _, m in tiles]
+            else:
+                predicted_list = [None] * len(tiles)
+            for tx, (camera, model), predicted in zip(chunk_tx, tiles, predicted_list):
+                if strength:
+                    camera, residual = blended(camera, model, predicted, strength)
+                    camera = camera + residual @ sensor.to_camera.T
+                camera = camera * sensor.output_gain
+                x0, x1 = max(tx, 0), min(tx+TILE, width)
+                sx, ex = x0-tx, x1-tx
+                buffer[y0-origin:y1-origin, x0:x1] += camera[sy:ey, sx:ex] * wy[:, None, None] * window[None, sx:ex, None]
+                completed += 1
+                if progress and time.monotonic() - last_progress >= 5:
+                    emit(event="progress", progress=completed/total, message=f"Denoising… {round(100*completed/total)}%")
+                    last_progress = time.monotonic()
         weight[y0-origin:y1-origin] += wy
         if ty < 0:
             continue

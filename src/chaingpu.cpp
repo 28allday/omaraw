@@ -96,6 +96,8 @@ int ColourPipeline::chain(const oma_chain_stage_t *stages, int count, const floa
                 oma::gpu::Options options;
                 options.maxError = .002; options.meanError = .0001;
                 options.memoryBudgetBytes = 768ULL * 1024 * 1024;
+                options.sharedDevice = primaryGpu->sharedDevice();
+                options.qualificationCachePath = qualificationCachePath("chain");
                 m_chainGpu = std::make_shared<oma::gpu::Context>(options);
             }
             gpu = m_chainGpu;

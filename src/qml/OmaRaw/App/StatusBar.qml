@@ -5,6 +5,7 @@ import OmaRaw.Ui
 Rectangle {
     id: root
     objectName: "statusBar"
+    property var shell: null
     property string message: ""
     property var browseInfo: null
     implicitHeight: Theme.hStatusBar
@@ -15,6 +16,37 @@ Rectangle {
         anchors.fill: parent
         anchors.leftMargin: Theme.s3; anchors.rightMargin: Theme.s3
         spacing: Theme.s3
+        Row {
+            visible: root.shell !== null && (root.shell.workspace === "Library" || root.shell.workspace === "Develop")
+            spacing: 2
+            IconButton {
+                objectName: "toggleLeftPanelButton"
+                width: Theme.hStatusBar - 2; height: Theme.hStatusBar - 2
+                iconName: "panel-left"
+                checked: root.shell ? root.shell.sourceDockVisible : false
+                text: qsTr("Toggle left panel")
+                tip: qsTr("Show or hide the left sidebar (Tab toggles both side panels).")
+                onClicked: if (root.shell) root.shell.sourceDockVisible = !root.shell.sourceDockVisible
+            }
+            IconButton {
+                objectName: "toggleFilmstripButton"
+                width: Theme.hStatusBar - 2; height: Theme.hStatusBar - 2
+                iconName: "film"
+                checked: root.shell ? root.shell.filmstripVisible : false
+                text: qsTr("Toggle filmstrip")
+                tip: qsTr("Show or hide the bottom filmstrip (Shift+Tab toggles all panels).")
+                onClicked: if (root.shell) root.shell.filmstripVisible = !root.shell.filmstripVisible
+            }
+            IconButton {
+                objectName: "toggleRightPanelButton"
+                width: Theme.hStatusBar - 2; height: Theme.hStatusBar - 2
+                iconName: "panel-right"
+                checked: root.shell ? root.shell.inspectorVisible : false
+                text: qsTr("Toggle right panel")
+                tip: qsTr("Show or hide the right inspector/tools panel (Tab toggles both side panels).")
+                onClicked: if (root.shell) root.shell.inspectorVisible = !root.shell.inspectorVisible
+            }
+        }
         Text {
             text: root.browseInfo ? qsTr("%1 photos to review").arg(root.browseInfo.count) : qsTr("%1 photos").arg(Number(backend.totalCount).toLocaleString(Qt.locale(), "f", 0))
             font.family: Theme.monoFamily; font.pixelSize: Theme.fsLabel; color: Theme.textSecondary
@@ -76,29 +108,47 @@ Rectangle {
             }
         }
         Text {
-            visible: backend.importing || engine.offlineBusy
-            text: engine.offlineBusy ? qsTr("Offline copies") : qsTr("Importing")
+            visible: backend.importing || backend.hdrBusy || engine.offlineBusy || engine.denoise.batchBusy
+            text: backend.hdrBusy ? qsTr("HDR Merge")
+                : engine.denoise.batchBusy ? qsTr("Denoise %1/%2").arg(engine.denoise.batchDone + 1).arg(engine.denoise.batchTotal)
+                : engine.offlineBusy ? qsTr("Offline copies") : qsTr("Importing")
             font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textSecondary
             HoverHandler { id: jobHover }
-            Tooltip { visible: jobHover.hovered; text: qsTr("Background job"); description: engine.offlineBusy ? engine.offlineStatus : backend.importStatus }
+            Tooltip {
+                visible: jobHover.hovered; text: qsTr("Background job")
+                description: backend.hdrBusy ? backend.hdrStatus
+                    : engine.denoise.batchBusy ? engine.denoise.batchStatus
+                    : engine.offlineBusy ? engine.offlineStatus : backend.importStatus
+            }
         }
         Rectangle {
-            visible: backend.importing || engine.offlineBusy
+            visible: backend.importing || backend.hdrBusy || engine.offlineBusy || engine.denoise.batchBusy
             Layout.preferredWidth: 80; Layout.preferredHeight: 4
             radius: 2; color: Theme.controlBg
             HoverHandler { id: progressHover }
-            Tooltip { visible: progressHover.hovered; text: qsTr("Progress"); description: engine.offlineBusy ? engine.offlineStatus : backend.importStatus }
+            Tooltip {
+                visible: progressHover.hovered; text: qsTr("Progress")
+                description: backend.hdrBusy ? backend.hdrStatus
+                    : engine.denoise.batchBusy ? engine.denoise.batchStatus
+                    : engine.offlineBusy ? engine.offlineStatus : backend.importStatus
+            }
             Rectangle {
-                width: parent.width * (engine.offlineBusy ? engine.offlineProgress : backend.importProgress)
+                width: parent.width * (backend.hdrBusy ? backend.hdrProgress
+                    : engine.denoise.batchBusy ? engine.denoise.batchProgress
+                    : engine.offlineBusy ? engine.offlineProgress : backend.importProgress)
                 height: parent.height; radius: 2; color: Theme.accent
             }
         }
         IconButton {
-            visible: engine.offlineBusy
+            visible: backend.hdrBusy || engine.offlineBusy || engine.denoise.batchBusy
             Layout.preferredWidth: Theme.hStatusBar - 4; Layout.preferredHeight: Theme.hStatusBar - 4
-            iconName: "x"; text: qsTr("Cancel offline copy job")
-            tip: qsTr("Stop the copy operation. Completed copies remain available.")
-            onClicked: engine.cancelOfflineCopies()
+            iconName: "x"
+            text: backend.hdrBusy ? qsTr("Cancel HDR merge")
+                : engine.denoise.batchBusy ? qsTr("Cancel batch AI denoise") : qsTr("Cancel offline copy job")
+            tip: backend.hdrBusy ? qsTr("Stop the HDR merge operation.")
+                : engine.denoise.batchBusy ? qsTr("Stop batch AI denoise. Completed DNG copies remain in the catalog.")
+                : qsTr("Stop the copy operation. Completed copies remain available.")
+            onClicked: backend.hdrBusy ? backend.cancelHdrMerge() : (engine.denoise.batchBusy ? engine.denoise.cancelBatch() : engine.cancelOfflineCopies())
         }
         // Said only when processing is not ready: the engine behind it is
         // not something to read while working (Help ▸ About credits it).

@@ -32,6 +32,7 @@ struct Capabilities {
     std::string device, reason;
     uint32_t vendorId = 0, deviceId = 0, apiVersion = 0;
     int maxTextureSize = 0;
+    uint64_t vramBytes = 0;
 };
 struct Result {
     Image image;
@@ -49,12 +50,20 @@ struct Benchmark {
 // The consuming engine's completed CPU result and measured processing time.
 // Borrowed only for the call; warmup retains its own bounded copies.
 struct CpuReference { ImageView image; double milliseconds = 0; };
+struct SharedDevice;
 struct Options {
     // Exact runtime device name, for an explicit user selection or diagnostics.
     // Empty lets Vulkan choose a suitable device without vendor assumptions.
     std::string deviceName;
     uint64_t memoryBudgetBytes = 512ULL * 1024 * 1024;
     double maxError = 0.002, meanError = 0.0001;
+    // Optional disk cache path for verified Vulkan/CPU qualification decisions
+    // keyed by device, driver apiVersion, and pipeline hash. Empty disables
+    // persistence (default for isolated unit tests).
+    std::string qualificationCachePath;
+    uint64_t qualificationVersion = 1;
+    // Optional shared Vulkan device handle from another Context::sharedDevice().
+    std::shared_ptr<SharedDevice> sharedDevice;
 };
 
 // Immutable operation list after submission. Every factory installs both a
@@ -91,6 +100,7 @@ public:
     Context(const Context &) = delete;
     Context &operator=(const Context &) = delete;
     Capabilities capabilities();
+    std::shared_ptr<SharedDevice> sharedDevice() const;
     Result run(const Image &, const Pipeline &, Preference = Preference::Automatic,
                const std::atomic_bool *cancel = nullptr);
     Result run(ImageView, const Pipeline &, Preference = Preference::Automatic,

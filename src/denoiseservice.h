@@ -29,6 +29,11 @@ class DenoiseService : public QObject {
     Q_PROPERTY(QString before READ before NOTIFY changed)
     Q_PROPERTY(QString after READ after NOTIFY changed)
     Q_PROPERTY(QVariantMap previewArea READ previewArea NOTIFY previewAreaChanged)
+    Q_PROPERTY(bool batchBusy READ batchBusy NOTIFY batchChanged)
+    Q_PROPERTY(int batchDone READ batchDone NOTIFY batchChanged)
+    Q_PROPERTY(int batchTotal READ batchTotal NOTIFY batchChanged)
+    Q_PROPERTY(double batchProgress READ batchProgress NOTIFY batchChanged)
+    Q_PROPERTY(QString batchStatus READ batchStatus NOTIFY batchChanged)
 public:
     explicit DenoiseService(EngineService *engine);
     ~DenoiseService() override;
@@ -37,6 +42,11 @@ public:
     bool canCancel() const { return m_busy && !m_finishingCopy; }
     QString status() const { return m_status; }
     double progress() const { return m_progress; }
+    bool batchBusy() const { return m_batchBusy; }
+    int batchDone() const { return m_batchDone; }
+    int batchTotal() const { return m_batchTotal; }
+    double batchProgress() const { return m_batchTotal > 0 ? (double(m_batchDone) + m_batchItemProgress) / double(m_batchTotal) : 0.0; }
+    QString batchStatus() const { return m_batchStatus; }
     double strength() const { return m_strength; }
     void setStrength(double value);
     QString backend() const { return m_backend; }
@@ -61,10 +71,15 @@ public:
     Q_INVOKABLE void saveCopy(const QString &fileOrUrl);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();
+    Q_INVOKABLE int enqueueBatch(const QStringList &paths, double strength = -1, const QString &backend = QString(), int isoOverride = -1);
+    Q_INVOKABLE void cancelBatch();
 signals:
     void changed();
+    void batchChanged();
     void previewAreaChanged();
     void saved(const QString &path, const QString &source, int variant);
+    void batchItemSaved(const QString &path, const QString &source);
+    void batchFinished(int succeeded, int failed, int skipped);
     void operationFailed(const QString &message);
 private:
     QString home() const;
@@ -77,6 +92,23 @@ private:
     void fail(const QString &message);
     void clearPreview();
     bool mutableSetting();
+    void startNextBatchItem();
+    void launchBatchProcess();
+    void stopBatchProcess();
+    void readBatchOutput();
+    void batchProcessFinished(int code, QProcess::ExitStatus exit);
+    struct BatchItem { QString source; double strength = .6; QString backend = "auto"; int isoOverride = 0; };
+    QList<BatchItem> m_batchQueue;
+    BatchItem m_batchCurrent;
+    QProcess m_batchProcess;
+    QTimer m_batchTimeout;
+    std::shared_ptr<QTemporaryDir> m_batchTemp;
+    QByteArray m_batchOutput, m_batchErrors;
+    QVariantMap m_batchRequest, m_batchAnswer;
+    QString m_batchDestination, m_batchStatus;
+    int m_batchDone = 0, m_batchTotal = 0, m_batchSucceeded = 0, m_batchFailed = 0, m_batchSkipped = 0, m_batchSerial = 0;
+    double m_batchItemProgress = 0;
+    bool m_batchBusy = false, m_batchStopping = false, m_batchRetried = false;
     EngineService *m_engine;
     QProcess m_process;
     QTimer m_timeout;

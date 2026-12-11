@@ -14,7 +14,9 @@
 #include <deque>
 #include <thread>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <map>
 #include <mutex>
@@ -44,6 +46,27 @@ bool allChain(const std::vector<Operation> &ops) {
     if (ops.empty()) return false;
     for (const auto &op : ops) if (op.kind != Operation::Chain) return false;
     return true;
+}
+bool allTexture(const std::vector<Operation> &ops) {
+    return ops.size() == 1 && ops[0].kind == Operation::Texture;
+}
+// Compact 128-bit digest of a pipeline qualification key for disk persistence.
+std::string keyDigest(const std::string &text) {
+    uint64_t h1 = 14695981039346656037ULL, h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+    for (unsigned char c : text) {
+        h1 ^= c; h1 *= 1099511628211ULL;
+        h2 ^= uint64_t(c) + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+        h2 *= 1099511628211ULL;
+    }
+    char buf[33];
+    std::snprintf(buf, sizeof buf, "%016llx%016llx",
+                  static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2));
+    return buf;
+}
+std::string sanitiseHeaderField(const std::string &s) {
+    std::string out; out.reserve(s.size());
+    for (char c : s) out.push_back((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
+    return out;
 }
 // Every operation reads only its own pixel (no blur, composite or texture),
 // so a slice of rows qualifies it for any size and its admission need not
@@ -183,29 +206,185 @@ Pipeline &Pipeline::over(std::shared_ptr<const Image> foreground, float opacity)
     Operation op{}; op.kind = Operation::Over; op.foreground = std::move(foreground); op.opacity = opacity; state_->operations.push_back(std::move(op)); return *this;
 }
 
-struct Context::State {
+struct SharedDevice {
     std::mutex mutex;
     Capabilities caps;
-    Options options;
     bool attempted = false, failed = false;
-    std::map<std::string, bool> admitted;
-    explicit State(Options o) : options(std::move(o)) {}
 #if OMA_GPU_WITH_VULKAN
     pl_log log = nullptr;
     pl_vulkan vk = nullptr;
     pl_dispatch dispatch = nullptr;
-    pl_tex pool[2] = {};
-    std::vector<pl_tex> texturePool;
-    pl_tex foregroundPool = nullptr;
-    std::shared_ptr<const Image> foregroundSource;
+    struct Resources {
+        pl_tex pool[2] = {};
+        std::vector<pl_tex> texturePool;
+        pl_tex foregroundPool = nullptr;
+        std::shared_ptr<const Image> foregroundSource;
+        struct Lut {
+            pl_gpu gpu; pl_tex texture; uint64_t bytes; std::string name; pl_tex_sample_mode sampling;
+            ~Lut() { pl_tex_destroy(gpu, &texture); }
+        };
+        struct Shader { std::string text, function; std::vector<std::shared_ptr<Lut>> luts; };
+        std::map<std::string, Shader> colours;
+        void clear(pl_vulkan dev) {
+            colours.clear();
+            foregroundSource.reset();
+            if (dev) {
+                for (auto &tex : texturePool) pl_tex_destroy(dev->gpu, &tex);
+                pl_tex_destroy(dev->gpu, &pool[0]);
+                pl_tex_destroy(dev->gpu, &pool[1]);
+                pl_tex_destroy(dev->gpu, &foregroundPool);
+            }
+            texturePool.clear();
+        }
+    };
+    std::vector<std::weak_ptr<Resources>> attached;
     std::mutex logMutex;
     std::string logError;
     std::string lastError() { std::lock_guard lock(logMutex); return logError; }
-    struct Lut {
-        pl_gpu gpu; pl_tex texture; uint64_t bytes; std::string name; pl_tex_sample_mode sampling;
-        ~Lut() { pl_tex_destroy(gpu, &texture); }
-    };
-    struct Shader { std::string text, function; std::vector<std::shared_ptr<Lut>> luts; };
+    void attachLocked(const std::shared_ptr<Resources> &res) {
+        attached.erase(std::remove_if(attached.begin(), attached.end(), [](const auto &w) { return w.expired(); }), attached.end());
+        attached.push_back(res);
+    }
+    void releaseLocked() {
+        for (auto &weak : attached) if (auto res = weak.lock()) res->clear(vk);
+        attached.clear();
+        pl_dispatch_destroy(&dispatch); pl_vulkan_destroy(&vk); pl_log_destroy(&log);
+    }
+    ~SharedDevice() { std::lock_guard lock(mutex); releaseLocked(); }
+    // One process, one verdict: a Vulkan loader that has no usable device
+    // is not entered again by a later context (some loaders fault when
+    // enumerating without a driver), and instance creation is serialised.
+    static std::mutex &initialiseMutex() { static std::mutex m; return m; }
+    static std::string &initialiseFailure() { static std::string reason; return reason; }
+    void initialiseLocked(const std::string &deviceName) {
+        if (attempted) return;
+        attempted = true;
+        std::lock_guard guard(initialiseMutex());
+        if (!initialiseFailure().empty()) { caps.reason = initialiseFailure(); return; }
+        pl_log_params lp{};
+        lp.log_level = PL_LOG_ERR; lp.log_priv = this;
+        lp.log_cb = [](void *p, pl_log_level, const char *message) {
+            auto &s = *static_cast<SharedDevice *>(p);
+            std::lock_guard lock(s.logMutex); s.logError = message;
+        };
+        log = pl_log_create(PL_API_VER, &lp);
+        auto params = pl_vulkan_default_params;
+        params.allow_software = false;
+        if (!deviceName.empty()) params.device_name = deviceName.c_str();
+        vk = pl_vulkan_create(log, &params);
+        if (!vk) {
+            caps.reason = lastError().empty() ? "No suitable Vulkan device" : lastError();
+            if (deviceName.empty()) initialiseFailure() = caps.reason;
+            releaseLocked();
+            return;
+        }
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(vk->phys_device, &properties);
+        caps.device = properties.deviceName; caps.vendorId = properties.vendorID; caps.deviceId = properties.deviceID; caps.apiVersion = properties.apiVersion;
+        caps.maxTextureSize = vk->gpu->limits.max_tex_2d_dim;
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysicalDeviceMemoryProperties(vk->phys_device, &memProps);
+        for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
+            if (memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                caps.vramBytes = std::max<uint64_t>(caps.vramBytes, memProps.memoryHeaps[i].size);
+        }
+        const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+        if (!fmt || !vk->gpu->glsl.compute) {
+            caps.reason = "Vulkan device lacks float32 compute images";
+            if (deviceName.empty()) initialiseFailure() = caps.reason;
+            releaseLocked();
+            return;
+        }
+        dispatch = pl_dispatch_create(log, vk->gpu);
+        caps.vulkan = dispatch != nullptr;
+        if (!caps.vulkan) { caps.reason = "Cannot create Vulkan shader dispatcher"; releaseLocked(); }
+    }
+#else
+    void initialiseLocked(const std::string &) { attempted = true; caps.reason = "Built with CPU processing only"; }
+    void releaseLocked() {}
+#endif
+};
+
+struct Context::State {
+    std::mutex mutex;
+    Options options;
+    std::shared_ptr<SharedDevice> device;
+    std::map<std::string, bool> admitted;
+    std::map<std::string, bool> persistedByDigest;
+    std::string persistedHeader;
+    bool cacheValidated = false;
+#if OMA_GPU_WITH_VULKAN
+    std::shared_ptr<SharedDevice::Resources> resources = std::make_shared<SharedDevice::Resources>();
+    using Lut = SharedDevice::Resources::Lut;
+    using Shader = SharedDevice::Resources::Shader;
+#endif
+    explicit State(Options o) : options(std::move(o)), device(options.sharedDevice ? options.sharedDevice : std::make_shared<SharedDevice>()) {
+        readQualificationCacheFile();
+    }
+    ~State() {
+#if OMA_GPU_WITH_VULKAN
+        if (device && resources) {
+            std::lock_guard lock(device->mutex);
+            resources->clear(device->vk);
+        }
+#endif
+    }
+    std::string expectedCacheHeader(const Capabilities &c) const {
+        std::ostringstream out;
+        out << "oma-gpu-qualify v" << options.qualificationVersion << ' '
+            << c.vendorId << ' ' << c.deviceId << ' ' << c.apiVersion << ' '
+            << sanitiseHeaderField(c.device);
+        return out.str();
+    }
+    void readQualificationCacheFile() {
+        if (options.qualificationCachePath.empty()) return;
+        std::ifstream in(options.qualificationCachePath);
+        if (!in) return;
+        std::string header;
+        if (!std::getline(in, header) || header.empty()) return;
+        persistedHeader = header;
+        std::string line;
+        while (std::getline(in, line) && persistedByDigest.size() < 256) {
+            if (line.size() < 3 || (line[0] != '0' && line[0] != '1') || line[1] != ' ') continue;
+            persistedByDigest[line.substr(2)] = (line[0] == '1');
+        }
+    }
+    void validateQualificationCache(const Capabilities &c) {
+        if (cacheValidated) return;
+        cacheValidated = true;
+        if (persistedHeader.empty() || !c.vulkan || persistedHeader != expectedCacheHeader(c))
+            persistedByDigest.clear();
+    }
+    void saveQualificationCache(const Capabilities &c) {
+        if (options.qualificationCachePath.empty() || !c.vulkan) return;
+        for (const auto &kv : admitted) {
+            if (persistedByDigest.size() >= 256) persistedByDigest.erase(persistedByDigest.begin());
+            persistedByDigest[keyDigest(kv.first)] = kv.second;
+        }
+        const std::string tmp = options.qualificationCachePath + ".tmp";
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << expectedCacheHeader(c) << '\n';
+        for (const auto &kv : persistedByDigest) out << (kv.second ? '1' : '0') << ' ' << kv.first << '\n';
+        out.flush();
+        if (!out) { std::remove(tmp.c_str()); return; }
+        out.close();
+        std::rename(tmp.c_str(), options.qualificationCachePath.c_str());
+    }
+    Capabilities initialise() {
+        Capabilities c;
+        {
+            std::lock_guard devLock(device->mutex);
+            device->initialiseLocked(options.deviceName);
+#if OMA_GPU_WITH_VULKAN
+            if (device->vk && resources) device->attachLocked(resources);
+#endif
+            c = device->caps;
+        }
+        validateQualificationCache(c);
+        return c;
+    }
+#if OMA_GPU_WITH_VULKAN
     // Dynamic wheel values keep the shader reusable; qualification still
     // includes every coefficient and compares with the native pixels.
     struct ChainUniforms {
@@ -236,55 +415,8 @@ struct Context::State {
             }
         }
     };
-    std::map<std::string, Shader> colours;
-    void releaseDevice() {
-        colours.clear();
-        foregroundSource.reset();
-        if (vk) { for (auto &tex : texturePool) pl_tex_destroy(vk->gpu, &tex); pl_tex_destroy(vk->gpu, &pool[0]); pl_tex_destroy(vk->gpu, &pool[1]); pl_tex_destroy(vk->gpu, &foregroundPool); }
-        texturePool.clear();
-        pl_dispatch_destroy(&dispatch); pl_vulkan_destroy(&vk); pl_log_destroy(&log);
-    }
-    ~State() { releaseDevice(); }
-    // One process, one verdict: a Vulkan loader that has no usable device
-    // is not entered again by a later context (some loaders fault when
-    // enumerating without a driver), and instance creation is serialised.
-    static std::mutex &initialiseMutex() { static std::mutex m; return m; }
-    static std::string &initialiseFailure() { static std::string reason; return reason; }
-    void initialise() {
-        if (attempted) return;
-        attempted = true;
-        std::lock_guard guard(initialiseMutex());
-        if (!initialiseFailure().empty()) { caps.reason = initialiseFailure(); return; }
-        pl_log_params lp{};
-        lp.log_level = PL_LOG_ERR; lp.log_priv = this;
-        lp.log_cb = [](void *p, pl_log_level, const char *message) { auto &s = *static_cast<State *>(p); std::lock_guard lock(s.logMutex); s.logError = message; };
-        log = pl_log_create(PL_API_VER, &lp);
-        auto params = pl_vulkan_default_params;
-        params.allow_software = false;
-        if (!options.deviceName.empty()) params.device_name = options.deviceName.c_str();
-        vk = pl_vulkan_create(log, &params);
-        if (!vk) {
-            caps.reason = lastError().empty() ? "No suitable Vulkan device" : lastError();
-            if (options.deviceName.empty()) initialiseFailure() = caps.reason;
-            releaseDevice();
-            return;
-        }
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(vk->phys_device, &properties);
-        caps.device = properties.deviceName; caps.vendorId = properties.vendorID; caps.deviceId = properties.deviceID; caps.apiVersion = properties.apiVersion;
-        caps.maxTextureSize = vk->gpu->limits.max_tex_2d_dim;
-        const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
-        if (!fmt || !vk->gpu->glsl.compute) {
-            caps.reason = "Vulkan device lacks float32 compute images";
-            if (options.deviceName.empty()) initialiseFailure() = caps.reason;
-            releaseDevice();
-            return;
-        }
-        dispatch = pl_dispatch_create(log, vk->gpu);
-        caps.vulkan = dispatch != nullptr;
-        if (!caps.vulkan) { caps.reason = "Cannot create Vulkan shader dispatcher"; releaseDevice(); }
-    }
     std::shared_ptr<Lut> texture(const char *name, const float *data, unsigned w, unsigned h, unsigned d, int channels, OCIO::Interpolation interpolation) {
+        pl_vulkan vk = device->vk;
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, channels == 1 ? 1 : 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
         if (!fmt || !data || uint64_t(w) * std::max(1u,h) * std::max(1u,d) * (channels == 1 ? 4 : 16) > options.memoryBudgetBytes / 4 || w > 65536 || h > 65536 || d > 256 || uint64_t(w) * std::max(1u,h) * std::max(1u,d) > (1ULL << 24)) throw std::runtime_error("Unsupported OCIO LUT resource");
         std::vector<float> rgba;
@@ -300,6 +432,7 @@ struct Context::State {
         return std::shared_ptr<Lut>(new Lut{vk->gpu, tex, uint64_t(w) * std::max(1u,h) * std::max(1u,d) * (channels == 1 ? 4 : 16), name, interpolation == OCIO::INTERP_NEAREST ? PL_TEX_SAMPLE_NEAREST : PL_TEX_SAMPLE_LINEAR});
     }
     const Shader &colourShader(const OCIO::ConstProcessorRcPtr &processor) {
+        auto &colours = resources->colours;
         const std::string key = processor->getCacheID();
         if (const auto found = colours.find(key); found != colours.end()) return found->second;
         auto desc = OCIO::GpuShaderDesc::CreateShaderDesc();
@@ -337,6 +470,7 @@ struct Context::State {
         return desc;
     }
     void pass(pl_tex from, pl_tex to, const std::string &body, const Shader *shader = nullptr, pl_tex foreground = nullptr, const std::string *header = nullptr, const std::vector<pl_shader_var> *variables = nullptr) {
+        pl_dispatch dispatch = device->dispatch;
         std::vector<pl_shader_desc> descriptors{sampled("oma_input", from)};
         if (shader) for (const auto &lut : shader->luts) descriptors.push_back(sampled(lut->name.c_str(), lut->texture, lut->sampling));
         if (foreground) descriptors.push_back(sampled("oma_foreground", foreground));
@@ -349,19 +483,139 @@ struct Context::State {
         if (variables) { params.variables = variables->data(); params.num_variables = variables->size(); }
         if (!pl_shader_custom(sh, &params)) { pl_dispatch_abort(dispatch, &sh); throw std::runtime_error("Vulkan shader construction failed"); }
         pl_dispatch_params dp{}; dp.shader = &sh; dp.target = to;
-        if (!pl_dispatch_finish(dispatch, &dp)) throw ResourceFailure(lastError().empty() ? "Vulkan shader dispatch failed" : lastError());
+        if (!pl_dispatch_finish(dispatch, &dp)) throw ResourceFailure(device->lastError().empty() ? "Vulkan shader dispatch failed" : device->lastError());
+    }
+    void runTexturePasses(const Operation &op, int &current, const std::atomic_bool *cancel) {
+        auto &pool = resources->pool;
+        auto &texturePool = resources->texturePool;
+        const std::string sample = "ivec2 pos=ivec2(gl_GlobalInvocationID.xy); vec4 source=texelFetch(oma_input,pos,0);\n";
+        const auto radii = detail::textureRadii(op.textureScale);
+        const size_t n = radii.size();
+        pl_tex working = pool[current];
+        const pl_tex vertical = texturePool[n], a = texturePool[n+1], b = texturePool[n+2], result = texturePool[n+3];
+        for (int iteration = 0; iteration < 5; ++iteration) {
+            pl_tex low = working;
+            for (size_t s = 0; s < n; ++s) {
+                if (cancelled(cancel)) return;
+                const pl_tex next = s % 2 ? b : a;
+                pass(low, vertical, detail::textureBlur(1 << s, false));
+                if (cancelled(cancel)) return;
+                pass(vertical, next, detail::textureBlur(1 << s, true));
+                if (cancelled(cancel)) return;
+                pass(low, texturePool[s], sample + "color=vec4(source.rgb-texelFetch(oma_foreground,pos,0).rgb,1);", nullptr, next);
+                low = next;
+            }
+            for (int s = int(n)-1; s >= 0; --s) {
+                if (cancelled(cancel)) return;
+                const pl_tex next = s == 0 ? result : low == a ? b : a;
+                const auto speeds = detail::textureSpeeds(op.textureAmount, op.textureScale, radii[s]);
+                const float regularization = 99.f * (radii[s]*radii[s]) / 9.f;
+                std::vector<pl_shader_var> variables(2);
+                variables[0].var = pl_var_vec4("oma_texture_speeds");
+                variables[0].data = speeds.data(); variables[0].dynamic = true;
+                variables[1].var = pl_var_float("oma_texture_regularization");
+                variables[1].data = &regularization; variables[1].dynamic = true;
+                pass(low, next, detail::textureSolve(1 << s), nullptr, texturePool[s], nullptr, &variables);
+                low = next;
+            }
+            working = result;
+        }
+        if (cancelled(cancel)) return;
+        pass(working, pool[1-current], sample + "color=vec4(source.rgb,texelFetch(oma_foreground,pos,0).a);", nullptr, pool[current]);
+        current = 1-current;
+    }
+    // Tiled Texture execution with overlapping halos so full-resolution RAW
+    // exports stay inside the VRAM budget while matching full-frame diffusion.
+    Image gpuTextureTiled(ImageView input, const Operation &op, Result &stats, const std::atomic_bool *cancel, float *into, size_t intoRowBytes) {
+        pl_vulkan vk = device->vk;
+        pl_dispatch dispatch = device->dispatch;
+        auto &pool = resources->pool;
+        auto &texturePool = resources->texturePool;
+        const size_t textureSlots = detail::textureRadii(op.textureScale).size() + 4;
+        const uint64_t slots = textureSlots + 5;
+        const uint64_t available = options.memoryBudgetBytes - options.memoryBudgetBytes / 4;
+        const uint64_t maxTilePixels = (available / slots) / 16;
+        const int maxDim = std::min(device->caps.maxTextureSize, int(std::floor(std::sqrt(double(std::max<uint64_t>(1, maxTilePixels))))) & ~15);
+        const int pad = std::clamp(int(std::ceil(340.f / op.textureScale)) + 32, 64, 384);
+        if (maxDim < 256 || maxDim <= 2 * pad + 64)
+            throw std::runtime_error("Image exceeds GPU memory or texture budget");
+        const int step = maxDim - 2 * pad;
+        const uint64_t rowBytes = uint64_t(input.width) * 16;
+        if (into) {
+            const auto *inStart = reinterpret_cast<const char *>(input.pixels);
+            const auto *inEnd = inStart + size_t(input.height - 1) * input.rowBytes + rowBytes;
+            const auto *outStart = reinterpret_cast<const char *>(into);
+            const auto *outEnd = outStart + size_t(input.height - 1) * intoRowBytes + rowBytes;
+            if (outStart < inEnd && inStart < outEnd)
+                throw std::runtime_error("Multi-tile GPU pass cannot overwrite aliased input in place");
+        }
+        Image output;
+        if (!into) output = Image(input.width, input.height);
+        const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+        while (texturePool.size() > textureSlots) { pl_tex_destroy(vk->gpu, &texturePool.back()); texturePool.pop_back(); }
+        texturePool.resize(textureSlots, nullptr);
+        std::vector<float> tileIn, tileOut;
+        for (int ty0 = 0; ty0 < input.height; ty0 += step) {
+            const int ty1 = std::min(input.height, ty0 + step);
+            const int sy0 = std::max(0, ty0 - pad);
+            const int sy1 = std::min(input.height, ty1 + pad);
+            for (int tx0 = 0; tx0 < input.width; tx0 += step) {
+                if (cancelled(cancel)) return {};
+                const int tx1 = std::min(input.width, tx0 + step);
+                const int sx0 = std::max(0, tx0 - pad);
+                const int sx1 = std::min(input.width, tx1 + pad);
+                const int tw = sx1 - sx0, th = sy1 - sy0;
+                pl_tex_params tp{}; tp.w = tw; tp.h = th; tp.format = fmt;
+                tp.sampleable = tp.storable = tp.renderable = tp.host_readable = tp.host_writable = true;
+                for (auto &tex : pool) {
+                    if (!tex || tex->params.w != tp.w || tex->params.h != tp.h) ++stats.imageAllocations;
+                    if (!pl_tex_recreate(vk->gpu, &tex, &tp)) throw ResourceFailure("Vulkan image allocation failed");
+                }
+                for (auto &tex : texturePool) {
+                    if (!tex || tex->params.w != tp.w || tex->params.h != tp.h) ++stats.imageAllocations;
+                    if (!pl_tex_recreate(vk->gpu, &tex, &tp)) throw ResourceFailure("Vulkan Texture allocation failed");
+                }
+                tileIn.resize(size_t(tw) * th * 4);
+                for (int y = 0; y < th; ++y) {
+                    const char *srcRow = reinterpret_cast<const char *>(input.pixels) + size_t(sy0 + y) * input.rowBytes + size_t(sx0) * 16;
+                    std::memcpy(tileIn.data() + size_t(y) * tw * 4, srcRow, size_t(tw) * 16);
+                }
+                pl_dispatch_reset_frame(dispatch);
+                pl_tex_transfer_params upload{}; upload.tex = pool[0]; upload.ptr = tileIn.data(); upload.row_pitch = size_t(tw) * 16;
+                if (!pl_tex_upload(vk->gpu, &upload)) throw ResourceFailure("Vulkan image upload failed");
+                stats.uploadedBytes += uint64_t(tw) * th * 16;
+                int current = 0;
+                runTexturePasses(op, current, cancel);
+                if (cancelled(cancel)) return {};
+                tileOut.resize(size_t(tw) * th * 4);
+                pl_tex_transfer_params download{}; download.tex = pool[current]; download.ptr = tileOut.data(); download.row_pitch = size_t(tw) * 16;
+                if (!pl_tex_download(vk->gpu, &download)) throw ResourceFailure("Vulkan image download failed");
+                stats.downloadedBytes += uint64_t(tw) * th * 16;
+                const int ox = tx0 - sx0, oy = ty0 - sy0, cw = tx1 - tx0, ch = ty1 - ty0;
+                for (int y = 0; y < ch; ++y) {
+                    char *dstRow = into ? reinterpret_cast<char *>(into) + size_t(ty0 + y) * intoRowBytes + size_t(tx0) * 16
+                                        : reinterpret_cast<char *>(output.rgba.data()) + size_t(ty0 + y) * rowBytes + size_t(tx0) * 16;
+                    std::memcpy(dstRow, tileOut.data() + (size_t(oy + y) * tw + ox) * 4, size_t(cw) * 16);
+                }
+            }
+        }
+        stats.usedVulkan = true;
+        return output;
     }
     // A chain-only pipeline is per-pixel: it runs in horizontal bands sized
     // to the budget, so a whole sensor's worth of float RGBA never has to
     // fit the GPU at once, and it can write straight into the caller's rows.
     Image gpuChainBands(ImageView input, const std::vector<Operation> &ops, Result &stats, const std::atomic_bool *cancel, float *into, size_t intoRowBytes) {
-        if (input.width > caps.maxTextureSize) throw std::runtime_error("Image wider than the GPU texture limit");
+        pl_vulkan vk = device->vk;
+        pl_dispatch dispatch = device->dispatch;
+        auto &pool = resources->pool;
+        if (input.width > device->caps.maxTextureSize) throw std::runtime_error("Image wider than the GPU texture limit");
         std::vector<ChainStage> stages;
         for (const auto &op : ops) stages.insert(stages.end(), op.chain.begin(), op.chain.end());
         const uint64_t rowBytes = uint64_t(input.width) * 16;
         const uint64_t bandBudget = options.memoryBudgetBytes / 4; // two pool textures and staging
         int bandRows = int(std::max<uint64_t>(1, std::min<uint64_t>(uint64_t(input.height), bandBudget / rowBytes)));
-        bandRows = std::min(bandRows, caps.maxTextureSize);
+        bandRows = std::min(bandRows, device->caps.maxTextureSize);
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
         const std::string header = detail::chainHeader(), body = detail::chainBody(stages);
         const ChainUniforms uniforms(stages);
@@ -405,7 +659,12 @@ struct Context::State {
     }
     Image gpu(ImageView input, const std::vector<Operation> &ops, Result &stats, const std::atomic_bool *cancel, float *into = nullptr, size_t intoRowBytes = 0) {
         if (allChain(ops)) return gpuChainBands(input, ops, stats, cancel, into, intoRowBytes);
-        if (into) throw std::runtime_error("Direct output needs a per-pixel pipeline");
+        pl_vulkan vk = device->vk;
+        pl_dispatch dispatch = device->dispatch;
+        auto &pool = resources->pool;
+        auto &texturePool = resources->texturePool;
+        auto &foregroundPool = resources->foregroundPool;
+        auto &foregroundSource = resources->foregroundSource;
         const uint64_t imageBytes = uint64_t(input.width) * input.height * 16;
         size_t textureSlots = 0;
         for (const auto &op : ops) if (op.kind == Operation::Texture)
@@ -413,9 +672,13 @@ struct Context::State {
         // Resident intermediates, staging and composite; leave a quarter for LUTs.
         const uint64_t slots = textureSlots ? textureSlots + 5 : 8;
         const uint64_t available = textureSlots ? options.memoryBudgetBytes - options.memoryBudgetBytes / 4 : options.memoryBudgetBytes;
-        if (imageBytes > available / slots
-            || input.width > caps.maxTextureSize || input.height > caps.maxTextureSize)
+        const bool overBudget = imageBytes > available / slots
+            || input.width > device->caps.maxTextureSize || input.height > device->caps.maxTextureSize;
+        if (overBudget) {
+            if (allTexture(ops)) return gpuTextureTiled(input, ops[0], stats, cancel, into, intoRowBytes);
             throw std::runtime_error("Image exceeds GPU memory or texture budget");
+        }
+        if (into && !allTexture(ops)) throw std::runtime_error("Direct output needs a per-pixel or Texture pipeline");
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
         pl_tex_params tp{}; tp.w = input.width; tp.h = input.height; tp.format = fmt;
         tp.sampleable = tp.storable = tp.renderable = tp.host_readable = tp.host_writable = true;
@@ -447,43 +710,8 @@ struct Context::State {
                     if (cancelled(cancel)) return {};
                 }
             } else if (op.kind == Operation::Texture) {
-                const auto radii = detail::textureRadii(op.textureScale);
-                const size_t n = radii.size();
-                pl_tex working = pool[current];
-                const pl_tex vertical = texturePool[n], a = texturePool[n+1], b = texturePool[n+2], result = texturePool[n+3];
-                for (int iteration = 0; iteration < 5; ++iteration) {
-                    pl_tex low = working;
-                    for (size_t s = 0; s < n; ++s) {
-                        if (cancelled(cancel)) return {};
-                        const pl_tex next = s % 2 ? b : a;
-                        pass(low, vertical, detail::textureBlur(1 << s, false));
-                        if (cancelled(cancel)) return {};
-                        pass(vertical, next, detail::textureBlur(1 << s, true));
-                        if (cancelled(cancel)) return {};
-                        pass(low, texturePool[s], sample + "color=vec4(source.rgb-texelFetch(oma_foreground,pos,0).rgb,1);", nullptr, next);
-                        low = next;
-                    }
-                    for (int s = int(n)-1; s >= 0; --s) {
-                        if (cancelled(cancel)) return {};
-                        const pl_tex next = s == 0 ? result : low == a ? b : a;
-                        // Slider values are data, not shader source. Baking
-                        // them in compiled another diffusion kernel at every
-                        // scale for each amount and preview resolution.
-                        const auto speeds = detail::textureSpeeds(op.textureAmount, op.textureScale, radii[s]);
-                        const float regularization = 99.f * (radii[s]*radii[s]) / 9.f;
-                        std::vector<pl_shader_var> variables(2);
-                        variables[0].var = pl_var_vec4("oma_texture_speeds");
-                        variables[0].data = speeds.data(); variables[0].dynamic = true;
-                        variables[1].var = pl_var_float("oma_texture_regularization");
-                        variables[1].data = &regularization; variables[1].dynamic = true;
-                        pass(low, next, detail::textureSolve(1 << s), nullptr, texturePool[s], nullptr, &variables);
-                        low = next;
-                    }
-                    working = result;
-                }
+                runTexturePasses(op, current, cancel);
                 if (cancelled(cancel)) return {};
-                pass(working, pool[1-current], sample + "color=vec4(source.rgb,texelFetch(oma_foreground,pos,0).a);", nullptr, pool[current]);
-                current = 1-current;
             } else if (op.kind == Operation::Chain) {
                 const std::string header = detail::chainHeader(), body = detail::chainBody(op.chain);
                 const ChainUniforms uniforms(op.chain);
@@ -512,20 +740,25 @@ struct Context::State {
                 current = 1-current;
             }
         }
-        Image output(input.width, input.height);
-        pl_tex_transfer_params download{}; download.tex = pool[current]; download.ptr = output.rgba.data();
+        Image output;
+        if (!into) output = Image(input.width, input.height);
+        pl_tex_transfer_params download{}; download.tex = pool[current];
+        download.ptr = into ? reinterpret_cast<void *>(into) : reinterpret_cast<void *>(output.rgba.data());
+        download.row_pitch = into ? intoRowBytes : size_t(input.width) * 16;
         if (!pl_tex_download(vk->gpu, &download)) throw ResourceFailure("Vulkan image download failed");
-        stats.downloadedBytes += output.rgba.size() * sizeof(float);
+        stats.downloadedBytes += imageBytes;
+        stats.usedVulkan = true;
         return output;
     }
-#else
-    void initialise() { attempted = true; caps.reason = "Built with CPU processing only"; }
 #endif
     static std::string key(ImageView image, const std::vector<Operation> &ops) {
         std::ostringstream out;
-        // A chain is per-pixel: its parity and its speed against the CPU do
-        // not depend on the image, so one qualification covers every size.
-        if (allChain(ops)) out << "chain:"; else if (perPixel(ops)) out << "pixel:"; else out << image.width << 'x' << image.height << ':';
+        // A chain is per-pixel and Texture is keyed by (amount, sourceScale),
+        // so one qualification covers every size (including tiled full-res export).
+        if (allChain(ops)) out << "chain:";
+        else if (perPixel(ops)) out << "pixel:";
+        else if (allTexture(ops)) out << "texture:";
+        else out << image.width << 'x' << image.height << ':';
         for (const auto &op : ops) {
             out << op.kind << ':' << number(op.sigma) << ':' << number(op.opacity);
             if (op.kind == Operation::Chain) for (const auto &st : op.chain) {
@@ -548,36 +781,60 @@ struct Context::State {
         }
         return out.str();
     }
-    Result run(ImageView input, const std::vector<Operation> &ops, Preference preference, const std::atomic_bool *cancel, bool cpuRecovery = true, float *into = nullptr, size_t intoRowBytes = 0) {
+    std::optional<bool> lookupAdmission(const std::string &k) {
+        if (const auto found = admitted.find(k); found != admitted.end()) return found->second;
+        if (!cacheValidated && !persistedByDigest.empty()) initialise();
+        if (cacheValidated && !persistedByDigest.empty()) {
+            const auto found = persistedByDigest.find(keyDigest(k));
+            if (found != persistedByDigest.end()) {
+                admitted[k] = found->second;
+                return found->second;
+            }
+        }
+        return std::nullopt;
+    }
+    Result run(ImageView input, const std::vector<Operation> &ops, Preference preference, const std::atomic_bool *cancel, bool cpuRecovery = true, float *into = nullptr, size_t intoRowBytes = 0, bool nonBlockingDevice = false) {
         const auto start = Clock::now(); Result result;
         if (!input.valid()) throw std::invalid_argument("Invalid input image");
         for (const auto &op : ops) if (op.foreground && (!op.foreground->valid() || op.foreground->width != input.width || op.foreground->height != input.height)) throw std::invalid_argument("Composite dimensions differ");
         if (cancelled(cancel)) { result.cancelled = true; return result; }
-        const auto admission = admitted.find(key(input, ops));
-        const bool requested = preference == Preference::Vulkan || (preference == Preference::Automatic && admission != admitted.end() && admission->second);
+        const std::string k = key(input, ops);
+        const auto admittedValue = preference == Preference::Automatic ? lookupAdmission(k) : std::nullopt;
+        const bool requested = preference == Preference::Vulkan || (preference == Preference::Automatic && admittedValue.value_or(false));
         if (requested) {
-            initialise();
+            std::unique_lock devLock(device->mutex, std::defer_lock);
+            if (nonBlockingDevice ? devLock.try_lock() : (devLock.lock(), true)) {
+                device->initialiseLocked(options.deviceName);
 #if OMA_GPU_WITH_VULKAN
-            if (caps.vulkan && !failed) {
-                try { result.image = gpu(input, ops, result, cancel, into, intoRowBytes); result.usedVulkan = into ? result.usedVulkan && !cancelled(cancel) : result.image.valid(); }
-                catch (const std::exception &e) {
-                    failed = dynamic_cast<const ResourceFailure *>(&e) || pl_gpu_is_failed(vk->gpu);
-                    result.fallbackReason = e.what();
-                    if (failed) {
-                        caps.vulkan = false; caps.reason = result.fallbackReason;
-                        admitted.clear();
-                        // An allocation failure need not mark libplacebo's
-                        // device lost. Keeping its pools and qualifying each
-                        // new slider value would keep starving the interface.
-                        releaseDevice();
-                    } else if (admission != admitted.end()) {
-                        // An unsupported job does not disable unrelated work.
-                        admitted.erase(admission);
+                if (device->vk && resources) device->attachLocked(resources);
+                validateQualificationCache(device->caps);
+                if (device->caps.vulkan && !device->failed) {
+                    try {
+                        result.image = gpu(input, ops, result, cancel, into, intoRowBytes);
+                        result.usedVulkan = into ? result.usedVulkan && !cancelled(cancel) : result.image.valid();
+                    } catch (const std::exception &e) {
+                        const bool fatal = dynamic_cast<const ResourceFailure *>(&e) || (device->vk && pl_gpu_is_failed(device->vk->gpu));
+                        result.fallbackReason = e.what();
+                        if (fatal) {
+                            device->failed = true;
+                            device->caps.vulkan = false; device->caps.reason = result.fallbackReason;
+                            admitted.clear();
+                            persistedByDigest.clear();
+                            // An allocation failure need not mark libplacebo's
+                            // device lost. Keeping its pools and qualifying each
+                            // new slider value would keep starving the interface.
+                            device->releaseLocked();
+                        } else {
+                            // An unsupported job does not disable unrelated work.
+                            admitted.erase(k);
+                        }
                     }
-                }
-            } else
+                } else
 #endif
-                result.fallbackReason = caps.reason.empty() ? "Vulkan disabled after a device failure" : caps.reason;
+                    result.fallbackReason = device->caps.reason.empty() ? "Vulkan disabled after a device failure" : device->caps.reason;
+            } else {
+                result.fallbackReason = "Vulkan device busy";
+            }
         }
         if (cancelled(cancel)) { result.image = {}; result.cancelled = true; result.usedVulkan = false; result.milliseconds = elapsed(start); return result; }
         if (into) { result.milliseconds = elapsed(start); return result; }
@@ -619,7 +876,8 @@ Context::Context(Options options) : state_(std::make_unique<State>(options)), wo
         throw std::invalid_argument("Invalid GPU parity tolerance");
 }
 Context::~Context() { worker_.reset(); }
-Capabilities Context::capabilities() { std::lock_guard lock(state_->mutex); state_->initialise(); return state_->caps; }
+Capabilities Context::capabilities() { std::lock_guard lock(state_->mutex); return state_->initialise(); }
+std::shared_ptr<SharedDevice> Context::sharedDevice() const { return state_->device; }
 Result Context::run(const Image &image, const Pipeline &pipeline, Preference preference, const std::atomic_bool *cancel) {
     return run(image.view(), pipeline, preference, cancel);
 }
@@ -629,19 +887,20 @@ Result Context::run(ImageView image, const Pipeline &pipeline, Preference prefer
     if (preference == Preference::Automatic && !lock.try_lock())
         return State({}).run(image, pipeline.state_->operations, Preference::Cpu, cancel);
     if (!lock.owns_lock()) lock.lock();
-    return state_->run(image, pipeline.state_->operations, preference, cancel);
+    return state_->run(image, pipeline.state_->operations, preference, cancel, true, nullptr, 0, preference == Preference::Automatic);
 }
 Result Context::tryRun(ImageView image, const Pipeline &pipeline, const std::atomic_bool *cancel) {
     std::unique_lock lock(state_->mutex, std::try_to_lock);
     if (!lock.owns_lock()) return {};
-    return state_->run(image, pipeline.state_->operations, Preference::Automatic, cancel, false);
+    return state_->run(image, pipeline.state_->operations, Preference::Automatic, cancel, false, nullptr, 0, true);
 }
 Result Context::tryRunInto(ImageView image, float *output, size_t rowBytes, const Pipeline &pipeline, const std::atomic_bool *cancel) {
+    const auto &ops = pipeline.state_->operations;
     if (!image.valid() || !output || rowBytes < size_t(image.width) * 16 || rowBytes % 16 != 0
-        || rowBytes > SIZE_MAX / size_t(image.height) || !allChain(pipeline.state_->operations)) return {};
+        || rowBytes > SIZE_MAX / size_t(image.height) || (!allChain(ops) && !allTexture(ops))) return {};
     std::unique_lock lock(state_->mutex, std::try_to_lock);
     if (!lock.owns_lock()) return {};
-    return state_->run(image, pipeline.state_->operations, Preference::Automatic, cancel, false, output, rowBytes);
+    return state_->run(image, ops, Preference::Automatic, cancel, false, output, rowBytes, true);
 }
 Benchmark Context::benchmark(const Image &image, const Pipeline &pipeline, int repeats) {
     return benchmark(image.view(), pipeline, repeats);
@@ -662,11 +921,12 @@ Benchmark Context::benchmarkReference(ImageView image, const Pipeline &pipeline,
     std::vector<float> delivered;
     if (native) delivered.resize(size_t(image.width) * image.height * 4);
     const auto key = state_->key(image, pipeline.state_->operations);
+    Capabilities caps;
     {
         std::lock_guard lock(state_->mutex);
         state_->admitted.erase(key);
-        state_->initialise();
-        if (!state_->caps.vulkan || state_->failed) { result.reason = state_->caps.reason; return result; }
+        caps = state_->initialise();
+        if (!caps.vulkan || state_->device->failed) { result.reason = caps.reason; return result; }
     }
     repeats = std::clamp(repeats, 1, 9);
     std::vector<double> cpuTimes, gpuTimes;
@@ -710,6 +970,7 @@ Benchmark Context::benchmarkReference(ImageView image, const Pipeline &pipeline,
         std::lock_guard lock(state_->mutex);
         if (state_->admitted.size() >= 128) state_->admitted.clear();
         state_->admitted[key] = result.preferVulkan;
+        state_->saveQualificationCache(caps);
     }
     result.reason = result.preferVulkan ? "Vulkan passed parity and end-to-end timing" : "CPU is faster including transfers";
     return result;
@@ -724,9 +985,17 @@ Decision Context::decision(int width, int height, const Pipeline &pipeline) cons
     {
         std::unique_lock lock(state_->mutex, std::try_to_lock);
         if (!lock.owns_lock()) return Decision::Cpu;
-        if (state_->attempted && (!state_->caps.vulkan || state_->failed)) return Decision::Cpu;
+        {
+            std::unique_lock devLock(state_->device->mutex, std::try_to_lock);
+            if (devLock.owns_lock() && state_->device->attempted && (!state_->device->caps.vulkan || state_->device->failed))
+                return Decision::Cpu;
+        }
         const auto found = state_->admitted.find(key);
         if (found != state_->admitted.end()) return found->second ? Decision::Vulkan : Decision::Cpu;
+        if (state_->cacheValidated && !state_->persistedByDigest.empty()) {
+            const auto persisted = state_->persistedByDigest.find(keyDigest(key));
+            if (persisted != state_->persistedByDigest.end()) return persisted->second ? Decision::Vulkan : Decision::Cpu;
+        }
     }
     std::lock_guard lock(worker_->mutex);
     return worker_->job || worker_->tried.count(key) ? Decision::Cpu : Decision::Untried;
@@ -755,6 +1024,16 @@ bool Context::warmupReference(ImageView image, const Pipeline &pipeline, const C
             }
             image = ImageView{image.width, rows, image.pixels, image.rowBytes};
         }
+    } else if (image.valid() && allTexture(pipeline.state_->operations)
+               && uint64_t(image.width) * image.height * (native ? 32 : 16) > 64ULL * 1024 * 1024) {
+        // Large Texture jobs (e.g., full-resolution exports) qualify on a
+        // bounded center crop against cpuTexture so border clamping matches.
+        const int cw = std::min(image.width, 1024), ch = std::min(image.height, 1024);
+        const int ox = (image.width - cw) / 2, oy = (image.height - ch) / 2;
+        const auto *origin = reinterpret_cast<const float *>(
+            reinterpret_cast<const char *>(image.pixels) + size_t(oy) * image.rowBytes + size_t(ox) * 16);
+        image = ImageView{cw, ch, origin, image.rowBytes};
+        native = nullptr;
     }
     if (!image.valid() || uint64_t(image.width) * image.height * (native ? 32 : 16) > 64ULL * 1024 * 1024 ||
         decision(image.width,image.height,pipeline) != Decision::Untried) return false;

@@ -1,5 +1,6 @@
 #include "aiservice.h"
 #include "airuntime.h"
+#include "autotag.h"
 #include "engineservice.h"
 #include "displaycolour.h"
 #include "colourpipeline.h"
@@ -25,7 +26,7 @@
 AiService::AiService(EngineService *engine) : QObject(engine), m_engine(engine) {
     m_process.setParent(this); m_process.setObjectName("aiWorker");
     m_idle.setParent(this); m_idle.setObjectName("aiIdleTimer");
-    m_gpu = QSettings().value("ai/vulkan", false).toBool();
+    m_gpu = QSettings().value("ai/vulkan", true).toBool();
     connect(&DisplayColour::instance(), &DisplayColour::changed, this, &AiService::changed);
     m_timeout.setSingleShot(true); m_idle.setSingleShot(true); m_idle.setInterval(120000);
     m_process.setUnixProcessParameters(QProcess::UnixProcessFlag::CreateNewSession);
@@ -351,6 +352,27 @@ void AiService::selectBox(double x0, double y0, double x1, double y1) {
     if (std::abs(x1 - x0) < .002 || std::abs(y1 - y0) < .002) return;
     rememberSelection(); m_box = {qMin(x0, x1), qMin(y0, y1), qMax(x0, x1), qMax(y0, y1)}; requestMask();
 }
+void AiService::selectSubject(const QString &kind) {
+    if (m_busy || m_sourcePending) return;
+    if (m_mode.isEmpty()) start(QStringLiteral("mask"));
+    if (m_mode.isEmpty() || !current() || !m_temp) return;
+    const QImage image(m_temp->filePath("source.png"));
+    if (image.isNull()) { failed(tr("Cannot read the preview for subject detection.")); return; }
+    const auto found = AutoTags::bestSubject(image, kind);
+    if (!found) {
+        m_status = kind == "person" ? tr("No person detected automatically. Click or draw a box around the subject.")
+            : kind == "animal" ? tr("No animal detected automatically. Click or draw a box around the subject.")
+            : tr("No clear subject detected automatically. Click or draw a box around it.");
+        emit changed();
+        return;
+    }
+    rememberSelection();
+    m_points.clear();
+    m_box = {found->x0, found->y0, found->x1, found->y1};
+    m_status = tr("Detected %1 — finding outline…").arg(found->label.toLower());
+    emit changed();
+    requestMask();
+}
 void AiService::undoPoint() {
     if (m_busy || m_selectionUndo.isEmpty() || !current()) return;
     const auto state = m_selectionUndo.takeLast();
@@ -462,6 +484,16 @@ void AiService::acceptMask() {
     m_acceptingMask = true;
     m_status = tr("Creating editable mask…"); setBusy(true);
     m_engine->addAiSelection(mask);
+}
+void AiService::acceptSoftMask(const QString &target) {
+    if (m_busy || m_mode != "mask" || !current() || !hasSelection()) return;
+    if (!m_engine->maintenanceReady()) { failed(tr("Wait for the photo to finish rendering before accepting the mask.")); return; }
+    const QImage mask(m_maskPath);
+    if (mask.isNull()) { failed(tr("The selection could not be read. Try Undo selection or select the object again.")); return; }
+    stopProcess();
+    m_acceptingMask = true;
+    m_status = tr("Creating soft raster mask…"); setBusy(true);
+    m_engine->addAiSoftMask(mask, target.isEmpty() ? QStringLiteral("exposure") : target);
 }
 void AiService::remove() {
     if (m_busy || m_mode != "remove" || !current() || !hasSelection()) return;

@@ -62,12 +62,14 @@ public:
     Q_INVOKABLE void start(const QString &mode);
     Q_INVOKABLE void point(double x, double y, bool subtract = false);
     Q_INVOKABLE void selectBox(double x0, double y0, double x1, double y1);
+    Q_INVOKABLE void selectSubject(const QString &kind = QStringLiteral("subject"));
     Q_INVOKABLE void undoPoint();
     Q_INVOKABLE void brushStroke(const QVariantList &points, bool subtract = false);
     Q_INVOKABLE void refineEdges();
     Q_INVOKABLE void clear();
     Q_INVOKABLE void invert();
     Q_INVOKABLE void acceptMask();
+    Q_INVOKABLE void acceptSoftMask(const QString &target = QStringLiteral("exposure"));
     Q_INVOKABLE void remove();
     Q_INVOKABLE void apply();
     Q_INVOKABLE void saveCopy(const QString &fileOrUrl);

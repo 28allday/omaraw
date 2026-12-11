@@ -47,6 +47,10 @@ class CaptureService : public QObject {
     Q_PROPERTY(QString lastCapture READ lastCapture NOTIFY sessionChanged)
     Q_PROPERTY(bool deleteFromCamera READ deleteFromCamera WRITE setDeleteFromCamera NOTIFY sessionChanged)
     Q_PROPERTY(bool listenToBody READ listenToBody WRITE setListenToBody NOTIFY sessionChanged)
+    Q_PROPERTY(bool liveFocusPeaking READ liveFocusPeaking WRITE setLiveFocusPeaking NOTIFY liveViewChanged)
+    Q_PROPERTY(bool sequenceActive READ sequenceActive NOTIFY sequenceChanged)
+    Q_PROPERTY(QString sequenceStatus READ sequenceStatus NOTIFY sequenceChanged)
+    Q_PROPERTY(int sequenceRemaining READ sequenceRemaining NOTIFY sequenceChanged)
 public:
     explicit CaptureService(QObject *parent = nullptr, CaptureTransport *transport = nullptr);
     ~CaptureService();
@@ -91,6 +95,11 @@ public:
     bool listenToBody() const { return m_listenToBody; }
     bool listening() const { return m_listening; }
     void setListenToBody(bool on);
+    bool liveFocusPeaking() const { return m_liveFocusPeaking; }
+    void setLiveFocusPeaking(bool on);
+    bool sequenceActive() const { return m_intervalActive || m_bracketActive; }
+    QString sequenceStatus() const { return m_sequenceStatus; }
+    int sequenceRemaining() const { return m_intervalActive ? m_intervalRemaining : (m_bracketActive ? m_bracketTargets.size() - m_bracketIndex : 0); }
 
     // Expands a naming template: {session} {seq} {seq:N} {date} {time}
     // {model}; the extension comes from the camera file.
@@ -102,6 +111,9 @@ public:
     Q_INVOKABLE void capture();
     Q_INVOKABLE void setControl(const QString &name, const QString &value);
     Q_INVOKABLE void reloadControls();
+    Q_INVOKABLE void startIntervalometer(int intervalSec, int count, int delaySec = 0);
+    Q_INVOKABLE void startBracketing(int shots, double stepEv);
+    Q_INVOKABLE void stopSequence();
 
 signals:
     void availableChanged();
@@ -113,6 +125,7 @@ signals:
     void liveViewChanged();
     void frameChanged();
     void sessionChanged();
+    void sequenceChanged();
     // A file landed in the session folder (one signal per file).
     void captured(const QString &path);
     // Completion of a one-shot transport request (also consumed by the CLI).
@@ -123,6 +136,9 @@ private:
     void setBusy(bool b);
     void requestFrame();
     void listen();
+    void sequenceTick();
+    void advanceBracketAfterShot();
+    void advanceBracketAfterControl();
 
     QThread m_thread;
     CaptureTransport *m_worker = nullptr;
@@ -132,6 +148,7 @@ private:
     QString m_controlsCommand, m_controlError;
     QVariantList m_cameras, m_controls;
     bool m_liveView = false;
+    bool m_liveFocusPeaking = false;
     bool m_frameInFlight = false, m_listening = false;
     bool m_disconnecting = false;
     int m_frameFailures = 0;
@@ -140,7 +157,12 @@ private:
     int m_frameSerial = 0;
     double m_fps = 0;
     qint64 m_lastFrameMs = 0;
-    QTimer m_frameTimer, m_listenTimer;
+    QTimer m_frameTimer, m_listenTimer, m_sequenceTimer;
+    bool m_intervalActive = false, m_bracketActive = false, m_bracketWaitingControl = false, m_bracketRestoring = false;
+    int m_intervalSec = 5, m_intervalCountdown = 0, m_intervalRemaining = 0, m_intervalTotal = 0;
+    int m_bracketIndex = 0;
+    QString m_bracketControlName, m_bracketOriginalValue, m_sequenceStatus;
+    QStringList m_bracketTargets;
     QString m_sessionFolder, m_sessionName, m_template = QStringLiteral("{session}_{seq:4}"), m_lastCapture;
     int m_shotCount = 0;
     bool m_deleteFromCamera = false, m_listenToBody = true;

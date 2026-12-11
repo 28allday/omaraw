@@ -22,8 +22,8 @@ Rectangle {
             Rectangle {
                 id: tile
                 required property int modelData
-                width: (root.width - Theme.s2 * (root.cols + 1)) / root.cols
-                height: (root.height - Theme.s2 * (root.rows + 1)) / root.rows
+                width: Math.max(0, (root.width - Theme.s2 * (root.cols + 1)) / root.cols)
+                height: Math.max(0, (root.height - Theme.s2 * (root.rows + 1)) / root.rows)
                 color: Theme.colourCritical ? Theme.pasteboard : Theme.panelBg
                 border.width: backend.currentId === modelData ? Theme.selectionRing : Theme.hairline
                 border.color: backend.currentId === modelData ? Theme.accent : Theme.border

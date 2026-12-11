@@ -98,8 +98,30 @@ DenoiseService::DenoiseService(EngineService *engine) : QObject(engine), m_engin
         emit saved(path, original, variant);
     });
     connect(&DisplayColour::instance(), &DisplayColour::changed, this, &DenoiseService::changed);
+    m_batchProcess.setUnixProcessParameters(QProcess::UnixProcessFlag::CreateNewSession);
+    m_batchTimeout.setSingleShot(true);
+    connect(&m_batchTimeout, &QTimer::timeout, this, [this] {
+        stopBatchProcess();
+        ++m_batchFailed; ++m_batchDone; m_batchItemProgress = 0;
+        m_batchStatus = tr("Batch denoise: timed out on %1, continuing…").arg(QFileInfo(m_batchCurrent.source).fileName());
+        emit batchChanged();
+        startNextBatchItem();
+    });
+    connect(&m_batchProcess, &QProcess::readyReadStandardOutput, this, &DenoiseService::readBatchOutput);
+    connect(&m_batchProcess, &QProcess::readyReadStandardError, this, [this] {
+        m_batchErrors += m_batchProcess.readAllStandardError(); m_batchErrors = m_batchErrors.right(4096);
+    });
+    connect(&m_batchProcess, &QProcess::finished, this, &DenoiseService::batchProcessFinished);
+    connect(&m_batchProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart && m_batchBusy) {
+            ++m_batchFailed; ++m_batchDone; m_batchItemProgress = 0;
+            m_batchStatus = tr("Batch denoise failed to start: %1").arg(m_batchProcess.errorString());
+            emit batchChanged();
+            startNextBatchItem();
+        }
+    });
 }
-DenoiseService::~DenoiseService() { stop(); }
+DenoiseService::~DenoiseService() { stop(); stopBatchProcess(); }
 QString DenoiseService::home() const {
     return AiRuntime::home("OMARAW_DENOISE_HOME", "denoise", "denoise/v1");
 }
@@ -428,6 +450,247 @@ void DenoiseService::finished(int code, QProcess::ExitStatus exit) {
             self->m_status = DenoiseService::tr("Keeping your edits on the denoised copy…");
             emit self->changed();
             self->m_engine->prepareDenoiseCopy(destPath, self->m_copyValues);
+        }, Qt::QueuedConnection);
+    });
+}
+
+namespace {
+QString unusedDenoiseDestination(const QString &sourcePath) {
+    const QFileInfo source(sourcePath);
+    const QString stem = source.absolutePath() + '/' + source.completeBaseName() + "-denoised";
+    for (int number = 0; number < 10000; ++number) {
+        const QString destination = stem + (number ? '-' + QString::number(number) : QString()) + ".dng";
+        bool used = QFileInfo::exists(destination) || QFileInfo(destination).isSymLink();
+        for (const auto &sidecar : Metadata::sidecarNames(destination))
+            used = used || QFileInfo::exists(sidecar) || QFileInfo(sidecar).isSymLink();
+        if (!used) return destination;
+    }
+    return {};
+}
+
+QString publishDenoisedDng(const QString &sourcePath, const QString &generated, const QString &destPath) {
+    QString err;
+    if (!Metadata::copyDenoiseMetadata(sourcePath, generated, &err)) {
+        return DenoiseService::tr("Cannot preserve camera metadata: %1").arg(err);
+    }
+    QTemporaryFile stage(QFileInfo(destPath).absolutePath() + "/.omaraw-denoise-XXXXXX.dng");
+    QFile input(generated);
+    if (!stage.open() || !input.open(QIODevice::ReadOnly))
+        return DenoiseService::tr("Cannot prepare the DNG copy in the destination folder.");
+    while (!input.atEnd()) {
+        const auto bytes = input.read(1024 * 1024);
+        if (bytes.isEmpty() || stage.write(bytes) != bytes.size())
+            return DenoiseService::tr("Could not write the DNG copy. Check free disk space.");
+    }
+    if (!stage.flush() || ::fsync(stage.handle()))
+        return DenoiseService::tr("Could not write the DNG copy. Check free disk space.");
+    const mode_t mask = ::umask(0); ::umask(mask);
+    ::fchmod(stage.handle(), 0666 & ~mask);
+    for (const auto &sidecar : Metadata::sidecarNames(destPath))
+        if (QFileInfo::exists(sidecar) || QFileInfo(sidecar).isSymLink())
+            return DenoiseService::tr("A sidecar now uses that name.");
+    const QByteArray fromB = QFile::encodeName(stage.fileName());
+    const QByteArray toB = QFile::encodeName(destPath);
+    if (::link(fromB.constData(), toB.constData()) == 0) return {};
+    const int linkErr = errno;
+    if (linkErr == EOPNOTSUPP || linkErr == EPERM || linkErr == ENOSYS) {
+#ifdef SYS_renameat2
+        if (::syscall(SYS_renameat2, AT_FDCWD, fromB.constData(), AT_FDCWD, toB.constData(), 1) == 0) {
+            stage.setAutoRemove(false);
+            return {};
+        } else if (errno == EINVAL || errno == ENOSYS) {
+            const QFileInfo dstInfo(destPath);
+            if (!dstInfo.exists() && !dstInfo.isSymLink() && ::rename(fromB.constData(), toB.constData()) == 0) {
+                stage.setAutoRemove(false);
+                return {};
+            }
+        }
+#endif
+    }
+    return DenoiseService::tr("Cannot save the DNG copy. Check disk space and permissions.");
+}
+}
+
+int DenoiseService::enqueueBatch(const QStringList &paths, double strength, const QString &backend, int isoOverride) {
+    if (!installed()) {
+        emit operationFailed(tr("The included denoise tools are missing or damaged. Reinstall the OmaRAW package."));
+        return 0;
+    }
+    const double useStrength = (std::isfinite(strength) && strength >= 0 && strength <= 1) ? strength : m_strength;
+    const QString useBackend = (backend == "auto" || backend == "cpu") ? backend : m_backend;
+    const int useIso = (isoOverride >= 0 && isoOverride <= 10000000) ? isoOverride : m_iso;
+    int added = 0;
+    for (const QString &path : paths) {
+        const QFileInfo info(path);
+        if (!info.isFile() || !Metadata::isRawExtension(info.suffix().toLower())) {
+            ++m_batchSkipped;
+            continue;
+        }
+        m_batchQueue.append({info.absoluteFilePath(), useStrength, useBackend, useIso});
+        ++added;
+    }
+    if (!added) {
+        if (!m_batchBusy) {
+            m_batchStatus = tr("No eligible online RAW photos selected for batch AI denoise.");
+            emit batchChanged();
+        }
+        return 0;
+    }
+    if (!m_batchBusy) {
+        m_batchDone = 0; m_batchTotal = added;
+        m_batchSucceeded = 0; m_batchFailed = 0; m_batchItemProgress = 0;
+        m_batchBusy = true;
+        emit batchChanged();
+        startNextBatchItem();
+    } else {
+        m_batchTotal += added;
+        emit batchChanged();
+    }
+    return added;
+}
+
+void DenoiseService::stopBatchProcess() {
+    m_batchTimeout.stop(); m_batchStopping = true;
+    if (m_batchProcess.state() != QProcess::NotRunning) {
+        const auto pid = m_batchProcess.processId();
+        if (pid > 0) ::kill(-pid, SIGTERM);
+        if (!m_batchProcess.waitForFinished(500)) { if (pid > 0) ::kill(-pid, SIGKILL); m_batchProcess.kill(); m_batchProcess.waitForFinished(1000); }
+    }
+    m_batchStopping = false;
+}
+
+void DenoiseService::cancelBatch() {
+    if (!m_batchBusy && m_batchQueue.isEmpty()) return;
+    ++m_batchSerial;
+    m_batchQueue.clear();
+    stopBatchProcess();
+    m_batchTemp.reset();
+    m_batchBusy = false; m_batchItemProgress = 0;
+    m_batchStatus = tr("Batch AI denoise cancelled (%1 completed).").arg(m_batchSucceeded);
+    emit batchChanged();
+}
+
+void DenoiseService::startNextBatchItem() {
+    if (!m_batchBusy) return;
+    while (!m_batchQueue.isEmpty()) {
+        m_batchCurrent = m_batchQueue.takeFirst();
+        const QFileInfo info(m_batchCurrent.source);
+        AssetRecord record;
+        if (!info.isFile() || !Metadata::read(m_batchCurrent.source, record)) {
+            ++m_batchSkipped; ++m_batchDone;
+            continue;
+        }
+        const QString destination = unusedDenoiseDestination(m_batchCurrent.source);
+        if (destination.isEmpty()) {
+            ++m_batchFailed; ++m_batchDone;
+            continue;
+        }
+        if (!prepareScripts()) {
+            ++m_batchFailed; ++m_batchDone;
+            continue;
+        }
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (!QDir().mkpath(cache)) { ++m_batchFailed; ++m_batchDone; continue; }
+        m_batchTemp = std::make_shared<QTemporaryDir>(cache + "/denoise-batch-XXXXXX");
+        if (!m_batchTemp->isValid()) { ++m_batchFailed; ++m_batchDone; continue; }
+        m_batchDestination = destination;
+        m_batchRetried = false;
+        m_batchItemProgress = 0;
+        const int iso = m_batchCurrent.isoOverride > 0 ? m_batchCurrent.isoOverride : record.iso;
+        m_batchRequest = {{"action", "save"}, {"image", m_batchCurrent.source}, {"directory", m_batchTemp->path()},
+                          {"strength", m_batchCurrent.strength}, {"iso", iso}, {"backend", m_batchCurrent.backend},
+                          {"make", record.make}, {"model", record.model}};
+        if (QFileInfo::exists(m_engine->rawCameraDatabase()))
+            m_batchRequest.insert("cameraDatabase", m_engine->rawCameraDatabase());
+        m_batchStatus = tr("Batch AI denoise (%1/%2): %3").arg(m_batchDone + 1).arg(m_batchTotal).arg(info.fileName());
+        emit batchChanged();
+        launchBatchProcess();
+        return;
+    }
+    m_batchBusy = false; m_batchTemp.reset(); m_batchItemProgress = 0;
+    m_batchStatus = tr("Batch AI denoise finished: %1 denoised%2%3.")
+        .arg(m_batchSucceeded)
+        .arg(m_batchFailed ? tr(", %1 failed").arg(m_batchFailed) : QString())
+        .arg(m_batchSkipped ? tr(", %1 skipped").arg(m_batchSkipped) : QString());
+    const int s = m_batchSucceeded, f = m_batchFailed, sk = m_batchSkipped;
+    m_batchSkipped = 0;
+    emit batchChanged();
+    emit batchFinished(s, f, sk);
+}
+
+void DenoiseService::launchBatchProcess() {
+    m_batchOutput.clear(); m_batchErrors.clear(); m_batchAnswer.clear();
+    QSaveFile request(m_batchTemp->filePath("request.json"));
+    const auto data = QJsonDocument::fromVariant(m_batchRequest).toJson(QJsonDocument::Compact);
+    if (!request.open(QIODevice::WriteOnly) || request.write(data) != data.size() || !request.commit()) {
+        ++m_batchFailed; ++m_batchDone;
+        startNextBatchItem();
+        return;
+    }
+    m_batchTimeout.start(5 * 60 * 1000);
+    m_batchProcess.start(home() + "/venv/bin/python", {"-I", "-B", home() + "/scripts/worker.py", "--home", home(), "--request", request.fileName()});
+}
+
+void DenoiseService::readBatchOutput() {
+    m_batchOutput += m_batchProcess.readAllStandardOutput();
+    if (m_batchOutput.size() > 65536) {
+        stopBatchProcess();
+        ++m_batchFailed; ++m_batchDone; m_batchItemProgress = 0;
+        emit batchChanged();
+        startNextBatchItem();
+        return;
+    }
+    while (m_batchOutput.contains('\n')) {
+        const int end = m_batchOutput.indexOf('\n');
+        const auto line = m_batchOutput.left(end);
+        m_batchOutput.remove(0, end + 1);
+        const auto answer = QJsonDocument::fromJson(line).object();
+        if (answer.value("event") == "progress") {
+            m_batchItemProgress = qBound(0.0, answer.value("progress").toDouble(m_batchItemProgress), 1.0);
+            m_batchTimeout.start(5 * 60 * 1000);
+            emit batchChanged();
+        } else if (answer.contains("ok")) {
+            m_batchAnswer = answer.toVariantMap();
+        }
+    }
+}
+
+void DenoiseService::batchProcessFinished(int code, QProcess::ExitStatus exit) {
+    if (m_batchStopping || !m_batchBusy) return;
+    readBatchOutput(); m_batchTimeout.stop();
+    if ((exit == QProcess::CrashExit || (code != 0 && m_batchAnswer.isEmpty()))
+        && !m_batchRetried && m_batchRequest.value("backend") == "auto") {
+        m_batchRetried = true; m_batchRequest["backend"] = "cpu";
+        launchBatchProcess();
+        return;
+    }
+    if (code != 0 || !m_batchAnswer.value("ok").toBool()) {
+        if (m_batchAnswer.value("repair_required").toBool()) m_repairRequired = true;
+        ++m_batchFailed; ++m_batchDone; m_batchItemProgress = 0;
+        emit batchChanged();
+        startNextBatchItem();
+        return;
+    }
+    const QString generated = m_batchTemp->filePath("denoised.dng");
+    const QString sourcePath = m_batchCurrent.source, destPath = m_batchDestination;
+    const auto tempKeep = m_batchTemp;
+    const int ticket = ++m_batchSerial;
+    QPointer<DenoiseService> self(this);
+    QThreadPool::globalInstance()->start([self, ticket, tempKeep, sourcePath, generated, destPath] {
+        const QString err = publishDenoisedDng(sourcePath, generated, destPath);
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, ticket, err, sourcePath, destPath] {
+            if (!self || !self->m_batchBusy || ticket != self->m_batchSerial) return;
+            if (err.isEmpty()) {
+                ++self->m_batchSucceeded;
+                emit self->batchItemSaved(destPath, sourcePath);
+            } else {
+                ++self->m_batchFailed;
+            }
+            ++self->m_batchDone;
+            self->m_batchItemProgress = 0;
+            emit self->batchChanged();
+            self->startNextBatchItem();
         }, Qt::QueuedConnection);
     });
 }

@@ -12,6 +12,13 @@ Item {
     id: root
     property var shell: null
     objectName: "captureWorkspace"
+    // 0: Off, 1: Rule of thirds, 2: Golden ratio, 3: 1:1 square, 4: 4:5, 5: 16:9
+    property int gridMode: 0
+    readonly property var gridLabels: [qsTr("Grid: Off"), qsTr("Rule of thirds"), qsTr("Golden ratio"), qsTr("Crop 1:1"), qsTr("Crop 4:5"), qsTr("Crop 16:9")]
+    property int intervalSeconds: 5
+    property int intervalShots: 10
+    property int bracketShots: 3
+    property double bracketStepEv: 1.0
 
     FolderPicker {
         id: sessionDialog
@@ -155,6 +162,30 @@ Item {
                     cache: false; asynchronous: false
                     fillMode: Image.PreserveAspectFit; smooth: true
                 }
+                // Live-view composition & crop guide overlay
+                Item {
+                    id: liveGridOverlay
+                    visible: live.visible && root.gridMode > 0 && live.paintedWidth > 0 && live.paintedHeight > 0
+                    width: live.paintedWidth; height: live.paintedHeight
+                    anchors.centerIn: live
+                    readonly property real ratioA: root.gridMode === 2 ? 0.381966 : (1.0 / 3.0)
+                    readonly property real ratioB: 1.0 - ratioA
+                    readonly property real cropAspect: root.gridMode === 3 ? 1.0 : root.gridMode === 4 ? 0.8 : root.gridMode === 5 ? (16.0 / 9.0) : 0
+                    readonly property real cropW: cropAspect > 0 ? Math.min(width, height * cropAspect) : width
+                    readonly property real cropH: cropAspect > 0 ? Math.min(height, width / cropAspect) : height
+                    // Rule of thirds / Golden ratio lines
+                    Rectangle { visible: root.gridMode === 1 || root.gridMode === 2; x: parent.width * parent.ratioA; y: 0; width: 1; height: parent.height; color: "#88ffffff" }
+                    Rectangle { visible: root.gridMode === 1 || root.gridMode === 2; x: parent.width * parent.ratioB; y: 0; width: 1; height: parent.height; color: "#88ffffff" }
+                    Rectangle { visible: root.gridMode === 1 || root.gridMode === 2; x: 0; y: parent.height * parent.ratioA; width: parent.width; height: 1; color: "#88ffffff" }
+                    Rectangle { visible: root.gridMode === 1 || root.gridMode === 2; x: 0; y: parent.height * parent.ratioB; width: parent.width; height: 1; color: "#88ffffff" }
+                    // Crop frame mask & border
+                    Rectangle {
+                        visible: parent.cropAspect > 0
+                        anchors.centerIn: parent
+                        width: parent.cropW; height: parent.cropH
+                        color: "transparent"; border.width: 1; border.color: "#ccffffff"
+                    }
+                }
                 LoupeView {
                     anchors.fill: parent
                     anchors.bottomMargin: bar.height + Theme.s3
@@ -201,6 +232,27 @@ Item {
                             tip: qsTr("Streams the camera's viewfinder here; it drains the battery faster.")
                             enabled: capture.connected && capture.canPreview
                             onClicked: capture.liveView = !capture.liveView
+                        }
+                        IconButton {
+                            objectName: "captureFocusPeakingButton"
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: capture.liveView
+                            iconName: "focus"
+                            checked: capture.liveFocusPeaking
+                            text: qsTr("Live focus peaking")
+                            tip: qsTr("Highlight in-focus edges in green over the live viewfinder.")
+                            onClicked: capture.liveFocusPeaking = !capture.liveFocusPeaking
+                        }
+                        ToolButton {
+                            objectName: "captureGridButton"
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: capture.liveView
+                            iconName: "grid-2x2"
+                            text: root.gridLabels[root.gridMode]
+                            showLabel: true
+                            checked: root.gridMode > 0
+                            tip: qsTr("Cycle live-view composition and crop guides (Thirds, Golden ratio, 1:1, 4:5, 16:9).")
+                            onClicked: root.gridMode = (root.gridMode + 1) % root.gridLabels.length
                         }
                         Rectangle {
                             id: shutter
@@ -318,6 +370,67 @@ Item {
                                         elide: Text.ElideRight
                                         font.family: Theme.monoFamily; font.pixelSize: Theme.fsLabel; color: Theme.textSecondary
                                     }
+                                }
+                            }
+                        }
+                        InspectorGroup {
+                            title: qsTr("Intervalometer & Bracketing"); helpSection: "capture"
+                            Column {
+                                x: Theme.s3; width: parent.width - Theme.s3 * 2; spacing: Theme.s2
+                                SliderField {
+                                    width: parent.width; stacked: true
+                                    label: qsTr("Interval"); from: 1; to: 120; stepSize: 1; decimals: 0; suffix: " s"
+                                    value: root.intervalSeconds; enabled: !capture.sequenceActive
+                                    onEditingFinished: v => root.intervalSeconds = Math.round(v)
+                                }
+                                SliderField {
+                                    width: parent.width; stacked: true
+                                    label: qsTr("Shots"); from: 1; to: 200; stepSize: 1; decimals: 0
+                                    value: root.intervalShots; enabled: !capture.sequenceActive
+                                    onEditingFinished: v => root.intervalShots = Math.round(v)
+                                }
+                                Flow {
+                                    width: parent.width; spacing: Theme.s1
+                                    ToolButton {
+                                        objectName: "startIntervalometerButton"
+                                        iconName: "clock"; text: qsTr("Start interval"); showLabel: true
+                                        enabled: capture.connected && capture.canCapture && !capture.sequenceActive
+                                        onClicked: capture.startIntervalometer(root.intervalSeconds, root.intervalShots, 0)
+                                    }
+                                    ToolButton {
+                                        objectName: "stopSequenceButton"
+                                        iconName: "x"; text: qsTr("Stop"); showLabel: true
+                                        visible: capture.sequenceActive
+                                        onClicked: capture.stopSequence()
+                                    }
+                                }
+                                Rectangle { width: parent.width; height: Theme.hairline; color: Theme.border }
+                                ComboField {
+                                    width: parent.width
+                                    model: [qsTr("3 shots"), qsTr("5 shots")]
+                                    currentIndex: root.bracketShots === 5 ? 1 : 0
+                                    enabled: !capture.sequenceActive
+                                    tipTitle: qsTr("Bracket count"); tip: qsTr("Number of exposure-bracketed frames to capture around the current exposure.")
+                                    onActivated: i => root.bracketShots = i === 1 ? 5 : 3
+                                }
+                                ComboField {
+                                    width: parent.width
+                                    model: [qsTr("±0.5 EV"), qsTr("±1.0 EV"), qsTr("±1.5 EV"), qsTr("±2.0 EV")]
+                                    currentIndex: root.bracketStepEv <= 0.6 ? 0 : root.bracketStepEv <= 1.2 ? 1 : root.bracketStepEv <= 1.7 ? 2 : 3
+                                    enabled: !capture.sequenceActive
+                                    tipTitle: qsTr("Bracket EV step"); tip: qsTr("Exposure step between consecutive bracketed frames (for HDR merge).")
+                                    onActivated: i => root.bracketStepEv = [0.5, 1.0, 1.5, 2.0][i]
+                                }
+                                ToolButton {
+                                    objectName: "startBracketingButton"
+                                    iconName: "layers"; text: qsTr("Shoot bracket"); showLabel: true
+                                    enabled: capture.connected && capture.canCapture && !capture.sequenceActive
+                                    onClicked: capture.startBracketing(root.bracketShots, root.bracketStepEv)
+                                }
+                                Text {
+                                    width: parent.width; wrapMode: Text.WordWrap; visible: text !== ""
+                                    text: capture.sequenceStatus
+                                    font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textSecondary
                                 }
                             }
                         }

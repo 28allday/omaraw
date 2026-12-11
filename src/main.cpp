@@ -16,6 +16,7 @@
 #include <QCommandLineParser>
 #include "headless.h"
 #include "autotag.h"
+#include <cstdio>
 #include <cstring>
 #include <QLockFile>
 #include <QSettings>
@@ -45,6 +46,10 @@
 #include <QDir>
 
 static int runApplication(int argc, char *argv[]) {
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-v") == 0)) {
+        std::printf("omaraw %s\n", OMARAW_VERSION);
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--auto-tag-worker") == 0) {
         qputenv("QT_QPA_PLATFORMTHEME", "");
         qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -53,8 +58,12 @@ static int runApplication(int argc, char *argv[]) {
     }
     // Headless work still needs QtGui for images and colour, but no display.
     // The plugin has to be chosen before the application exists.
+    bool helpFlag = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help-all") == 0)
+            helpFlag = true;
     const bool headless = Headless::requested(argc, argv);
-    if (headless && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
+    if ((headless || helpFlag) && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     const int probe = oma::gpu::quickProbeMain(app);
     if (probe >= 0) return probe;
@@ -114,8 +123,10 @@ static int runApplication(int argc, char *argv[]) {
     Headless::OutputGuard answer(headless);
     // A verb that needs no catalog answers before one is opened.
     if (headless) if (const int code = Headless::early(parser); code >= 0) return code;
-    // Interactive starts wait for OK before opening a catalog.
-    if (!headless && !qEnvironmentVariableIsSet("OMARAW_SKIP_LAUNCH") && qgetenv("OMA_GPU_RECOVERED") != "1") {
+    // Interactive starts show the welcome card unless disabled in Preferences (#16).
+    const bool showLaunch = QSettings().value(QStringLiteral("launch/showAtStartup"), true).toBool()
+                            || qEnvironmentVariableIsSet("OMARAW_LAUNCH_GRAB");
+    if (!headless && showLaunch && !qEnvironmentVariableIsSet("OMARAW_SKIP_LAUNCH") && qgetenv("OMA_GPU_RECOVERED") != "1") {
         const int result = LaunchScreen::run();
         if (result != LaunchScreen::Continue) return result;
     }
@@ -154,13 +165,23 @@ static int runApplication(int argc, char *argv[]) {
     // quietly becoming an empty one. Headless work has to be able to start a
     // shoot from nothing, so it may say it means to, and only then.
     bool mustExist = parser.isSet(QStringLiteral("catalog")) && !(headless && parser.isSet(QStringLiteral("new-catalog")));
+    // If the user previously opened a catalog and that file is now missing
+    // (unmounted drive or moved folder), report it in the chooser instead of
+    // silently opening an empty default catalog (#24).
+    if (!headless && !ask && !parser.isSet(QStringLiteral("catalog")) && !qEnvironmentVariableIsSet("OMARAW_CATALOG")) {
+        const QString remembered = QSettings().value(QStringLiteral("catalog/activePath")).toString();
+        if (!remembered.isEmpty() && !QFileInfo(remembered).isFile()) {
+            catalogPath = remembered;
+            mustExist = true;
+        }
+    }
 
     // Tries the current candidate; returns why it could not be used.
     auto tryOpen = [&]() -> QString {
         catalogLock.reset(); libraryLock.reset(); configLock.reset();
         const QFileInfo file(catalogPath);
         if (!file.isFile() && mustExist)
-            return QCoreApplication::translate("main", "That catalog does not exist.");
+            return QCoreApplication::translate("main", "That catalog does not exist. It may have been moved or its drive may be disconnected.");
         catalogPath = file.exists() ? file.canonicalFilePath() : file.absoluteFilePath();
         if (!QDir().mkpath(QFileInfo(catalogPath).absolutePath()))
             return QCoreApplication::translate("main", "Its folder cannot be created.");

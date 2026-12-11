@@ -25,6 +25,7 @@ HEADERS += \
     src/backend.h \
     src/catalog.h \
     src/engineservice.h \
+    src/engineservice_worker.h \
     src/headless.h \
     src/importer.h \
     src/metadata.h \
@@ -49,8 +50,14 @@ SOURCES += \
     src/headless.cpp \
     src/assetmodel.cpp \
     src/backend.cpp \
+    src/backend_library.cpp \
+    src/backend_operations.cpp \
+    src/backend_collections.cpp \
     src/catalog.cpp \
     src/engineservice.cpp \
+    src/engineservice_develop.cpp \
+    src/engineservice_locals.cpp \
+    src/engineservice_export.cpp \
     src/importer.cpp \
     src/metadata.cpp \
     src/finishing.cpp \
@@ -66,9 +73,9 @@ RESOURCES += src/resources.qrc
 RESOURCES += src/camera-profiles.qrc
 HEADERS += src/curatedpresets.h
 SOURCES += src/curatedpresets.cpp
-HEADERS += src/aiservice.h src/airuntime.h
+HEADERS += src/aiservice.h src/airuntime.h src/hdrmerge.h
 HEADERS += src/denoiseservice.h
-SOURCES += src/denoiseservice.cpp
+SOURCES += src/denoiseservice.cpp src/hdrmerge.cpp
 SOURCES += src/aiservice.cpp
 
 include(engine.pri)

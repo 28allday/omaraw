@@ -164,6 +164,35 @@ def refine_selection(photo, selection):
     return Image.fromarray(np.rint(result * 255).astype(np.uint8))
 
 
+def _qualify_cache_path(filename):
+    if os.environ.get("OMARAW_NO_GPU_CACHE"):
+        return None
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "omaraw"
+    return base / filename
+
+
+def _read_qualify_cache(path):
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_qualify_cache(path, data):
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 class Inference:
     def __init__(self, home, backend):
         self.home = Path(home)
@@ -175,6 +204,9 @@ class Inference:
         self.device = None
         self.notice = "CPU"
         self.manifest = json.loads(Path(__file__).with_name("models.json").read_text())
+        self.cache_path = _qualify_cache_path("ai-gpu-qualify-v1.json") if backend == "vulkan" else None
+        self.gpu_verified = {}
+        self._device_tag = ""
         if backend == "vulkan":
             try:
                 # ORT enumerates PCI GPUs on Linux and misses Apple's platform
@@ -187,13 +219,58 @@ class Inference:
                     except OSError:
                         pass
                 import onnxruntime_ep_webgpu as gpu
-                ort.register_execution_provider_library("webgpu", gpu.get_library_path())
+                try:
+                    ort.register_execution_provider_library("webgpu", gpu.get_library_path())
+                except Exception:
+                    pass
                 self.device = next(d for d in ort.get_ep_devices() if d.ep_name == gpu.get_ep_name())
+                self._device_tag = f"{ort.__version__}:{getattr(self.device, 'device_name', '')}:{getattr(self.device, 'vendor', '')}"
+                cached = _read_qualify_cache(self.cache_path)
+                for m in self.manifest["models"]:
+                    stem = m["name"].removesuffix(".onnx")
+                    ck = f"{self._device_tag}:{stem}:{m['sha256']}"
+                    if ck in cached and isinstance(cached[ck], bool):
+                        self.gpu_verified[stem] = cached[ck]
                 # Dawn chooses the adapter; get_ep_devices is not a reliable
                 # adapter selector. Do not claim a particular GPU here.
                 self.notice = "Vulkan (WebGPU)"
             except Exception as error:
                 self.notice = "CPU (Vulkan unavailable: " + str(error) + ")"
+
+    def _save_gpu_verdict(self, name, passed):
+        self.gpu_verified[name] = bool(passed)
+        if not self.cache_path:
+            return
+        entry = next((m for m in self.manifest["models"] if m["name"] == name + ".onnx"), None)
+        if not entry:
+            return
+        cached = _read_qualify_cache(self.cache_path)
+        cached[f"{self._device_tag}:{name}:{entry['sha256']}"] = bool(passed)
+        _write_qualify_cache(self.cache_path, cached)
+
+    def _run_lama(self, feeds):
+        if self.device is None or self.gpu_verified.get("lama") is False:
+            return self.session("lama", cpu=True).run(None, feeds)[0][0], "CPU"
+        if self.gpu_verified.get("lama") is True:
+            try:
+                out = self.session("lama", cpu=False).run(None, feeds)[0][0]
+                if np.isfinite(out).all():
+                    return out, "Vulkan (verified against CPU)"
+            except Exception:
+                pass
+            self._save_gpu_verdict("lama", False)
+            return self.session("lama", cpu=True).run(None, feeds)[0][0], "CPU (Vulkan failed)"
+        # First-time verification against CPU baseline.
+        cpu_out = self.session("lama", cpu=True).run(None, feeds)[0][0]
+        try:
+            gpu_out = self.session("lama", cpu=False).run(None, feeds)[0][0]
+            if np.isfinite(gpu_out).all() and np.allclose(cpu_out, gpu_out, rtol=0.02, atol=2.0):
+                self._save_gpu_verdict("lama", True)
+                return gpu_out, "Vulkan (verified against CPU)"
+        except Exception:
+            pass
+        self._save_gpu_verdict("lama", False)
+        return cpu_out, "CPU (GPU accuracy check failed)"
 
     def session(self, name, cpu=False):
         key = (name, bool(cpu or self.device is None))
@@ -248,7 +325,20 @@ class Inference:
             if key != self.image_key:
                 rgb = np.array(im.convert("RGB").resize((1024, 1024), Image.Resampling.BILINEAR), np.float32) / 255
                 rgb = (rgb - np.array([.485, .456, .406], np.float32)) / np.array([.229, .224, .225], np.float32)
-                self.embedding = self.session("sam2.encoder").run(None, {"image": rgb.transpose(2, 0, 1)[None].copy()})
+                tensor = rgb.transpose(2, 0, 1)[None].copy()
+                use_cpu = self.device is None or self.gpu_verified.get("sam2.encoder") is False
+                embedding = self.session("sam2.encoder", cpu=use_cpu).run(None, {"image": tensor})
+                if not use_cpu and self.gpu_verified.get("sam2.encoder") is None and self.cache_path is not None:
+                    cpu_embedding = self.session("sam2.encoder", cpu=True).run(None, {"image": tensor})
+                    ok = all(np.isfinite(g).all() and np.allclose(c, g, rtol=0.02, atol=0.05)
+                             for c, g in zip(cpu_embedding, embedding))
+                    self._save_gpu_verdict("sam2.encoder", ok)
+                    if ok:
+                        self.notice = "Vulkan (verified against CPU)"
+                    else:
+                        embedding = cpu_embedding
+                        self.notice = "CPU (GPU accuracy check failed)"
+                self.embedding = embedding
                 self.image_key = key
         feeds = dict(zip(["high_res_feats_0", "high_res_feats_1", "image_embed"], self.embedding))
         feeds.update(point_coords=np.array([coords], np.float32) * 1024,
@@ -319,8 +409,9 @@ class Inference:
         padding = ((0, 512-ph), (0, 512-pw))
         rgb = np.pad(np.array(photo, np.float32)/255, (*padding, (0, 0)), mode='symmetric')
         hole = np.pad(hole, padding, mode='symmetric')
-        result = self.session('lama', cpu=True).run(None, {
-            'image': rgb.transpose(2, 0, 1)[None].copy(), 'mask': hole[None, None]})[0][0].transpose(1, 2, 0)[:ph, :pw]
+        raw_lama, lama_backend = self._run_lama({
+            'image': rgb.transpose(2, 0, 1)[None].copy(), 'mask': hole[None, None]})
+        result = raw_lama.transpose(1, 2, 0)[:ph, :pw]
         if not np.isfinite(result).all():
             raise ValueError('The removal model returned invalid pixels')
         # Resize directly to the saved patch, avoiding a full context-sized
@@ -344,7 +435,7 @@ class Inference:
         with output.open('wb') as target:
             target.write(struct.pack('<8s6I64s', b'OREPAIR1', width, height, x0, y0, x1-x0, y1-y0, parent))
             payload.tofile(target)
-        return {'ok': True, 'path': str(output), 'backend': 'CPU'}
+        return {'ok': True, 'path': str(output), 'backend': lama_backend}
 
     def remove(self, request):
         # Portable, qualified CPU baseline; no vendor-specific runtime.

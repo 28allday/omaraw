@@ -39,6 +39,8 @@ int oma_engine_liquify_add(int imgid, int type, float x, float y, float dx, floa
 // disconnects that adjustment. Existing values and other users are preserved.
 int oma_engine_raster_set(int imgid, const char *path, const char *target, int inverse, float opacity);
 int oma_engine_raster_get(int imgid, const char *target, int *inverse, float *opacity);
+int oma_engine_raster_project_mask(int imgid, const uint8_t *mask, int mw, int mh, int stride,
+                                   uint8_t **out_pixels, int *out_w, int *out_h);
 int oma_engine_levels_set(int imgid, int channel, float black, float middle, float white);
 // Start a separate preset/snapshot action so it cannot replace the previous
 // action's last history row when both begin/end on the same module.

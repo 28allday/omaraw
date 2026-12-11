@@ -154,9 +154,11 @@ public:
         if (edge <= 0) edge = 512;
         const int variant = query.queryItemValue(QStringLiteral("v")).toInt();
         const bool original = query.queryItemValue(QStringLiteral("original")) == QLatin1String("1");
+        const bool peaking = query.queryItemValue(QStringLiteral("p")) == QLatin1String("1");
         m_image = loadThumbnail(m_cacheDir, path, mtime, edge, variant, original, &m_cancelled);
         if (m_image.isNull() && !m_cancelled.load()) m_error = QStringLiteral("no preview for %1").arg(path);
         m_image = DisplayColour::instance().convert(m_image);
+        if (peaking && !m_image.isNull() && !m_cancelled.load()) m_image = Thumbnailer::applyFocusPeaking(m_image);
         emit finished();
     }
 private:
@@ -325,4 +327,52 @@ void Thumbnailer::swapEntries(const QString &cacheDir, const QString &path, qint
     if (hasA) QFile::rename(a, tmp);
     if (hasB) { QFile::remove(aDst); QFile::rename(b, aDst); } else QFile::remove(aDst);
     if (hasA) { QFile::remove(bDst); QFile::rename(tmp, bDst); } else QFile::remove(bDst);
+}
+
+QImage Thumbnailer::applyFocusPeaking(const QImage &image) {
+    if (image.isNull() || image.width() < 4 || image.height() < 4) return image;
+    QImage out = image.convertToFormat(QImage::Format_ARGB32);
+    const int w = out.width(), h = out.height();
+    QVector<uchar> luma(size_t(w) * size_t(h));
+    for (int y = 0; y < h; ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(out.constScanLine(y));
+        uchar *dst = luma.data() + size_t(y) * size_t(w);
+        for (int x = 0; x < w; ++x) dst[x] = uchar((qRed(row[x]) * 77 + qGreen(row[x]) * 150 + qBlue(row[x]) * 29) >> 8);
+    }
+    int hist[256] = {};
+    QVector<uchar> mag(size_t(w) * size_t(h), 0);
+    for (int y = 1; y < h - 1; ++y) {
+        const uchar *up = luma.constData() + size_t(y - 1) * size_t(w);
+        const uchar *cur = luma.constData() + size_t(y) * size_t(w);
+        const uchar *dn = luma.constData() + size_t(y + 1) * size_t(w);
+        uchar *mRow = mag.data() + size_t(y) * size_t(w);
+        for (int x = 1; x < w - 1; ++x) {
+            const int lap = std::abs(4 * int(cur[x]) - int(cur[x - 1]) - int(cur[x + 1]) - int(up[x]) - int(dn[x]));
+            const uchar v = uchar(qMin(255, lap));
+            mRow[x] = v;
+            ++hist[v];
+        }
+    }
+    const qint64 total = qint64(w - 2) * qint64(h - 2);
+    const qint64 target = qMax<qint64>(1, total * 97 / 100);
+    qint64 acc = 0;
+    int threshold = 48;
+    for (int i = 0; i < 256; ++i) {
+        acc += hist[i];
+        if (acc >= target) { threshold = qBound(32, i, 140); break; }
+    }
+    for (int y = 1; y < h - 1; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(out.scanLine(y));
+        const uchar *mRow = mag.constData() + size_t(y) * size_t(w);
+        for (int x = 1; x < w - 1; ++x) {
+            if (mRow[x] >= threshold) {
+                const QRgb p = row[x];
+                const int r = (qRed(p) + 40 * 3) >> 2;
+                const int g = (qGreen(p) + 255 * 3) >> 2;
+                const int b = (qBlue(p) + 130 * 3) >> 2;
+                row[x] = qRgba(r, g, b, qAlpha(p));
+            }
+        }
+    }
+    return out;
 }

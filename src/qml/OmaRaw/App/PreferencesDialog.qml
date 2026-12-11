@@ -42,6 +42,7 @@ C.Dialog {
         Toggle {
             id: toggle
             objectName: setting.controlName
+            checkable: false
             width: parent.width; label: setting.label; tip: setting.description
             onClicked: setting.clicked()
         }
@@ -112,6 +113,7 @@ C.Dialog {
                     objectName: "preferencesLibrary"
                     visible: root.page === 1; width: parent.width; spacing: Theme.s3
                     Heading { title: qsTr("Startup and backups") }
+                    Setting { controlName: "showLaunchScreenPreference"; label: qsTr("Show welcome screen at startup"); description: qsTr("Show the welcome card with version details before opening the catalog."); checked: backend.showLaunchScreen; onClicked: backend.showLaunchScreen = !backend.showLaunchScreen }
                     Setting { controlName: "askCatalogPreference"; label: qsTr("Choose a library at startup"); description: qsTr("When off, reopen the last library. Ask if it is missing or already open in another window."); checked: backend.askCatalogAtStartup; onClicked: backend.askCatalogAtStartup = !backend.askCatalogAtStartup }
                     Setting { controlName: "autoBackupPreference"; label: qsTr("Back up the library daily"); description: qsTr("Back up the catalog and Develop data on opening. Keep the newest seven daily backups. Original photos and external profiles need separate backups."); checked: backend.autoBackup; onClicked: backend.autoBackup = !backend.autoBackup }
                     Action { text: qsTr("Show backups"); iconName: "folder-open"; onClicked: backend.revealBackups() }

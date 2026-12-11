@@ -7,9 +7,12 @@
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <opencv2/core.hpp>
 #include <opencv2/dnn.hpp>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <sys/resource.h>
@@ -137,6 +140,122 @@ QStringList AutoTags::members(const QString &key) {
     return out;
 }
 QString AutoTags::modelVersion() { return QStringLiteral("yolox-nano-0.1.1rc0-v2-all80"); }
+
+namespace {
+cv::dnn::Net loadYoloxNet() {
+    QFile model(QStringLiteral(":/autotag/yolox_nano.onnx"));
+    if (!model.open(QIODevice::ReadOnly)) throw std::runtime_error("Bundled auto-tag model is unavailable.");
+    const QByteArray bytes = model.readAll();
+    if (bytes.size() != 3659407 || QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()
+        != "c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d")
+        throw std::runtime_error("Bundled auto-tag model failed verification.");
+    // OpenCV 5's auto engine can ignore backend/target requests.
+    // Name a built-in CPU engine so the choice is explicit.
+    cv::dnn::Net net = cv::dnn::readNetFromONNX(reinterpret_cast<const char *>(bytes.constData()), bytes.size()
+#if CV_VERSION_MAJOR == 5 && CV_VERSION_MINOR == 0
+                                 , cv::dnn::ENGINE_CLASSIC
+#elif CV_VERSION_MAJOR >= 5
+                                 , cv::dnn::ENGINE_OPENCV
+#endif
+                                 );
+    net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
+    net.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
+    return net;
+}
+double boxIou(const AutoTags::Detection &a, const AutoTags::Detection &b) {
+    const double ix0 = std::max(a.x0, b.x0), iy0 = std::max(a.y0, b.y0);
+    const double ix1 = std::min(a.x1, b.x1), iy1 = std::min(a.y1, b.y1);
+    const double inter = std::max(0.0, ix1 - ix0) * std::max(0.0, iy1 - iy0);
+    const double areaA = std::max(0.0, a.x1 - a.x0) * std::max(0.0, a.y1 - a.y0);
+    const double areaB = std::max(0.0, b.x1 - b.x0) * std::max(0.0, b.y1 - b.y0);
+    const double uni = areaA + areaB - inter;
+    return uni > 1e-9 ? inter / uni : 0.0;
+}
+}
+
+QList<AutoTags::Detection> AutoTags::detectBoxes(const QImage &source, double minScore) {
+    if (source.isNull() || source.width() < 2 || source.height() < 2) return {};
+    try {
+        static QMutex netMutex;
+        static cv::dnn::Net sharedNet;
+        QMutexLocker lock(&netMutex);
+        if (sharedNet.empty()) sharedNet = loadYoloxNet();
+        const QImage image = source.convertToFormat(QImage::Format_RGB888);
+        cv::Mat rgb(image.height(), image.width(), CV_8UC3, const_cast<uchar *>(image.constBits()), image.bytesPerLine());
+        cv::Mat bgr, scaled, padded(416, 416, CV_8UC3, cv::Scalar(114, 114, 114));
+        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+        const double scale = std::min(416.0 / bgr.cols, 416.0 / bgr.rows);
+        const int width = std::max(1, int(bgr.cols * scale)), height = std::max(1, int(bgr.rows * scale));
+        cv::resize(bgr, scaled, cv::Size(width, height), 0, 0, cv::INTER_LINEAR);
+        scaled.copyTo(padded(cv::Rect(0, 0, width, height)));
+        sharedNet.setInput(cv::dnn::blobFromImage(padded, 1.0, cv::Size(416, 416), cv::Scalar(), false, false));
+        cv::Mat prediction = sharedNet.forward();
+        if (prediction.type() != CV_32F || prediction.total() != 3549 * 85 || !prediction.isContinuous()) return {};
+        QList<Detection> raw;
+        int row = 0;
+        for (const int stride : {8, 16, 32}) {
+            const int grid = 416 / stride;
+            for (int y = 0; y < grid; ++y) for (int x = 0; x < grid; ++x, ++row) {
+                const float *p = prediction.ptr<float>() + row * 85;
+                const double obj = double(p[4]);
+                if (!std::isfinite(obj) || obj < minScore) continue;
+                int bestClass = -1; double bestScore = minScore;
+                for (int c = 0; c < 80; ++c) {
+                    const double s = obj * double(p[5 + c]);
+                    if (std::isfinite(s) && s >= bestScore && s <= 1.0) { bestScore = s; bestClass = c; }
+                }
+                if (bestClass < 0) continue;
+                const double cx = (double(p[0]) + x) * stride, cy = (double(p[1]) + y) * stride;
+                const double bw = std::exp(std::clamp(double(p[2]), -10.0, 10.0)) * stride;
+                const double bh = std::exp(std::clamp(double(p[3]), -10.0, 10.0)) * stride;
+                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(bw) || !std::isfinite(bh)) continue;
+                const double x0 = std::clamp((cx - bw * 0.5) / width, 0.0, 1.0);
+                const double y0 = std::clamp((cy - bh * 0.5) / height, 0.0, 1.0);
+                const double x1 = std::clamp((cx + bw * 0.5) / width, 0.0, 1.0);
+                const double y1 = std::clamp((cy + bh * 0.5) / height, 0.0, 1.0);
+                if (x1 - x0 < 0.015 || y1 - y0 < 0.015) continue;
+                Detection d;
+                d.key = QString::fromLatin1(subjects[bestClass].key);
+                d.group = QString::fromLatin1(subjects[bestClass].group);
+                d.label = QCoreApplication::translate("AutoTags", subjects[bestClass].label);
+                d.score = bestScore;
+                d.x0 = x0; d.y0 = y0; d.x1 = x1; d.y1 = y1;
+                raw.append(d);
+            }
+        }
+        std::sort(raw.begin(), raw.end(), [](const Detection &a, const Detection &b) { return a.score > b.score; });
+        QList<Detection> kept;
+        for (const auto &d : raw) {
+            bool overlap = false;
+            for (const auto &k : kept) if (boxIou(d, k) > 0.45) { overlap = true; break; }
+            if (!overlap) { kept.append(d); if (kept.size() >= 16) break; }
+        }
+        return kept;
+    } catch (...) {
+        return {};
+    }
+}
+
+std::optional<AutoTags::Detection> AutoTags::bestSubject(const QImage &image, const QString &kind) {
+    const auto boxes = detectBoxes(image, 0.20);
+    if (boxes.isEmpty()) return std::nullopt;
+    const QString wanted = kind.trimmed().toLower();
+    double bestRank = -1.0;
+    std::optional<Detection> best;
+    for (const auto &d : boxes) {
+        if (wanted == "person" && d.group != "people") continue;
+        if (wanted == "animal" && d.group != "animals") continue;
+        const double area = (d.x1 - d.x0) * (d.y1 - d.y0);
+        const double cx = 0.5 * (d.x0 + d.x1), cy = 0.5 * (d.y0 + d.y1);
+        const double dist = std::hypot(cx - 0.5, cy - 0.5);
+        const double centerWeight = std::max(0.55, 1.0 - dist * 0.55);
+        const double classBoost = (d.group == "people" || d.group == "animals") ? 1.25
+            : (d.group == "transport" ? 1.1 : 1.0);
+        const double rank = d.score * (0.45 + 0.55 * std::sqrt(std::min(area, 0.65))) * centerWeight * classBoost;
+        if (rank > bestRank) { bestRank = rank; best = d; }
+    }
+    return best;
+}
 
 int AutoTags::workerMain() {
     // This process has its own OpenCV thread policy, independent of Develop.

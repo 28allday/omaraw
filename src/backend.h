@@ -97,6 +97,10 @@ class Backend : public QObject {
     // catalog opens and the last one is older than a day; the newest seven stay.
     Q_PROPERTY(bool autoBackup READ autoBackup WRITE setAutoBackup NOTIFY autoBackupChanged)
     Q_PROPERTY(bool askCatalogAtStartup READ askCatalogAtStartup WRITE setAskCatalogAtStartup NOTIFY askCatalogAtStartupChanged)
+    Q_PROPERTY(bool showLaunchScreen READ showLaunchScreen WRITE setShowLaunchScreen NOTIFY showLaunchScreenChanged)
+    Q_PROPERTY(bool hdrBusy READ hdrBusy NOTIFY hdrChanged)
+    Q_PROPERTY(double hdrProgress READ hdrProgress NOTIFY hdrChanged)
+    Q_PROPERTY(QString hdrStatus READ hdrStatus NOTIFY hdrChanged)
     // Keyboard shortcuts the user changed: {id: "Ctrl+Shift+X"}; "" = unbound.
     Q_PROPERTY(QVariantMap shortcutOverrides READ shortcutOverrides NOTIFY shortcutsChanged)
     // Accessibility: zero-length animations, and stronger text and borders.
@@ -185,6 +189,8 @@ public:
     void setAutoBackup(bool on);
     bool askCatalogAtStartup() const { return m_askCatalog; }
     void setAskCatalogAtStartup(bool on);
+    bool showLaunchScreen() const { return m_showLaunchScreen; }
+    void setShowLaunchScreen(bool on);
     QVariantMap shortcutOverrides() const { return m_shortcutOverrides; }
     bool reducedMotion() const { return m_reducedMotion; }
     void setReducedMotion(bool on);
@@ -396,6 +402,13 @@ public:
     Q_INVOKABLE bool openAiVersion(int id);
     Q_INVOKABLE bool openAiOriginal();
     Q_INVOKABLE bool openLatestAiVersion();
+    Q_INVOKABLE int batchDenoiseSelection(double strength = 0.6, const QString &backend = QStringLiteral("auto"), int isoOverride = 0);
+    Q_INVOKABLE QVariantMap analyzeFocus(int assetId);
+    bool hdrBusy() const { return m_hdrBusy; }
+    double hdrProgress() const { return m_hdrProgress; }
+    QString hdrStatus() const { return m_hdrStatus; }
+    Q_INVOKABLE bool mergeHdrSelection(bool align = true);
+    Q_INVOKABLE void cancelHdrMerge();
 
     // ── selection ──────────────────────────────────────────────────────
     // mode: 0 replace, 1 toggle (Ctrl), 2 extend (Shift)
@@ -600,6 +613,8 @@ signals:
     void autoAdvanceChanged();
     void autoBackupChanged();
     void askCatalogAtStartupChanged();
+    void showLaunchScreenChanged();
+    void hdrChanged();
     void shortcutsChanged();
     void accessibilityChanged();
     void colourCriticalChanged();
@@ -688,6 +703,7 @@ private:
     bool m_autoAdvance = false;
     bool m_autoBackup = true;
     bool m_askCatalog = false;
+    bool m_showLaunchScreen = true;
     QVariantMap m_shortcutOverrides;
     bool m_reducedMotion = false, m_highContrast = false;
     bool m_colourCritical = false;
@@ -732,6 +748,10 @@ private:
     mutable QCache<int, QImage> m_snapImages{64 * 1024}; // KiB, decoded previews
     QString m_snapCatalogPath;                         // guarded by m_snapMutex
     quint64 m_snapRevision = 0;
+    bool m_hdrBusy = false;
+    double m_hdrProgress = 0.0;
+    QString m_hdrStatus;
+    std::shared_ptr<std::atomic_bool> m_hdrCancel;
 };
 
 // image://snapshots/<id> — a snapshot's stored preview.

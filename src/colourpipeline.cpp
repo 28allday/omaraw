@@ -3,8 +3,10 @@
 #include <OpenColorIO/OpenColorIO.h>
 #include <oma/gpu/pipeline.h>
 #include <QColorSpace>
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDebug>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -12,6 +14,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QUrl>
 #include <lcms2.h>
 #include <algorithm>
@@ -155,8 +158,24 @@ struct ColourPipeline::State {
     QString path, display, view, id;
     double exposure = 0;
 };
+std::string ColourPipeline::qualificationCachePath(const char *tag) {
+    if (qEnvironmentVariableIsSet("OMARAW_NO_GPU_CACHE")
+        || qEnvironmentVariableIsSet("QT_TESTCASE_BUILDDIR")
+        || QStandardPaths::isTestModeEnabled()) return {};
+    const QString appName = QCoreApplication::applicationName();
+    if (appName.isEmpty() || appName.contains(QStringLiteral("tst_")) || appName.contains(QStringLiteral("test"), Qt::CaseInsensitive))
+        return {};
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (dir.isEmpty() || !QDir().mkpath(dir)) return {};
+    return (dir + QStringLiteral("/gpu-qualify-") + QString::fromLatin1(tag) + QStringLiteral(".txt")).toStdString();
+}
 ColourPipeline &ColourPipeline::instance() { static ColourPipeline p; return p; }
-ColourPipeline::ColourPipeline(QObject *parent) : QObject(parent), m_gpu(std::make_shared<oma::gpu::Context>()) { configure({}, {}, {}, 0, false); }
+ColourPipeline::ColourPipeline(QObject *parent) : QObject(parent) {
+    oma::gpu::Options options;
+    options.qualificationCachePath = qualificationCachePath("display");
+    m_gpu = std::make_shared<oma::gpu::Context>(options);
+    configure({}, {}, {}, 0, false);
+}
 ColourPipeline::~ColourPipeline() = default;
 std::shared_ptr<const ColourPipeline::State> ColourPipeline::state() const { QMutexLocker lock(&m_mutex); return m_state; }
 QString ColourPipeline::configPath() const { auto s = state(); return s ? s->path : QString(); }

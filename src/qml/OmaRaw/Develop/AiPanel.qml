@@ -53,9 +53,29 @@ Column {
     Column {
         width: parent.width; spacing: Theme.s2; visible: root.selecting
         CheckField {
-            width: parent.width; text: qsTr("Use GPU for selection"); checkable: false; checked: engine.ai.useGpu; enabled: !engine.ai.busy
-            tip: qsTr("Optional Vulkan acceleration. CPU works on every supported machine and may be faster on integrated graphics. Removal currently uses CPU.")
+            width: parent.width; text: qsTr("Use GPU (Vulkan)"); checkable: false; checked: engine.ai.useGpu; enabled: !engine.ai.busy
+            tip: qsTr("Uses Vulkan acceleration verified against CPU for both selection and object removal, falling back automatically if unavailable.")
             onClicked: engine.ai.useGpu = !engine.ai.useGpu
+        }
+        Flow {
+            width: parent.width; spacing: Theme.s1; visible: root.kind === "mask"
+            ToolButton {
+                objectName: "aiSelectSubject"
+                text: qsTr("Select Subject"); iconName: "wand-sparkles"; showLabel: true
+                enabled: !engine.ai.busy
+                tip: qsTr("Automatically locate the main subject and trace its outline.")
+                onClicked: engine.ai.selectSubject("subject")
+            }
+            ToolButton {
+                objectName: "aiSelectPerson"
+                text: qsTr("Person"); showLabel: true; enabled: !engine.ai.busy
+                onClicked: engine.ai.selectSubject("person")
+            }
+            ToolButton {
+                objectName: "aiSelectAnimal"
+                text: qsTr("Animal"); showLabel: true; enabled: !engine.ai.busy
+                onClicked: engine.ai.selectSubject("animal")
+            }
         }
         Text {
             width: parent.width; wrapMode: Text.WordWrap
@@ -127,6 +147,17 @@ Column {
                         if (root.develop) root.develop.maskVisualsShown = true
                         engine.ai.acceptMask()
                     } else engine.ai.remove()
+                }
+            }
+            ToolButton {
+                objectName: "acceptAiSoftMask"
+                text: qsTr("Create soft raster mask")
+                visible: root.kind === "mask"
+                enabled: !engine.ai.busy && engine.ai.hasSelection
+                tip: qsTr("Preserves soft feathered edges (especially after Refine edges) as a non-destructive raster mask connected to Exposure and External mask.")
+                onClicked: {
+                    if (root.develop) root.develop.maskVisualsShown = true
+                    engine.ai.acceptSoftMask("exposure")
                 }
             }
             ToolButton { objectName: "applyAiRemoval"; text: qsTr("Apply removal"); visible: engine.ai.result !== ""; enabled: !engine.ai.busy; onClicked: engine.ai.apply() }

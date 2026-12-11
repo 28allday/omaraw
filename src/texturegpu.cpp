@@ -14,14 +14,25 @@ int ColourPipeline::texture(const float *input, float *output, int w, int h,
                             int (*cancelled)(void *), void *request) {
     if (!gpuEnabled() || qEnvironmentVariable("OMA_GPU") == "cpu") return 0;
     try {
-        std::shared_ptr<oma::gpu::Context> gpu;
+        std::shared_ptr<oma::gpu::Context> primaryGpu, gpu;
         {
             QMutexLocker lock(&m_mutex);
             if (!m_gpu) return 0; // resources have been released for shutdown
+            primaryGpu = m_gpu;
+            gpu = m_textureGpu;
+        }
+        if (!gpu) {
+            const auto caps = primaryGpu->capabilities();
+            QMutexLocker lock(&m_mutex);
+            if (!m_gpu) return 0;
             if (!m_textureGpu) {
                 oma::gpu::Options options;
                 options.maxError = .0001; options.meanError = .00001;
-                options.memoryBudgetBytes = 640ULL * 1024 * 1024;
+                options.memoryBudgetBytes = caps.vramBytes >= (3ULL << 30)
+                    ? std::min<uint64_t>(2ULL << 30, caps.vramBytes / 3)
+                    : 640ULL * 1024 * 1024;
+                options.sharedDevice = primaryGpu->sharedDevice();
+                options.qualificationCachePath = qualificationCachePath("texture");
                 m_textureGpu = std::make_shared<oma::gpu::Context>(options);
             }
             gpu = m_textureGpu;
@@ -38,10 +49,9 @@ int ColourPipeline::texture(const float *input, float *output, int w, int h,
         // observed in the engine's generation predicate immediately afterwards.
         textureCancelled.store(false);
         if (cancelled && cancelled(request)) return 1;
-        auto result = gpu->tryRun(source, pipeline, &textureCancelled);
+        auto result = gpu->tryRunInto(source, output, size_t(w) * 16, pipeline, &textureCancelled);
         if (result.cancelled || (cancelled && cancelled(request))) return 1;
         if (!result.usedVulkan) return 0;
-        std::memcpy(output, result.image.rgba.data(), result.image.rgba.size() * sizeof(float));
         ++gpuCalls;
         return 1;
     } catch (const std::exception &e) {

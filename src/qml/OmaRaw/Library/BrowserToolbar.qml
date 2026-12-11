@@ -228,6 +228,15 @@ Rectangle {
             currentIndex: Math.max(0, modes.indexOf(root.shell.browserMode))
             onActivated: idx => root.shell.browserMode = modes[idx]
         }
+        IconButton {
+            objectName: "libraryFullscreenButton"
+            anchors.verticalCenter: parent.verticalCenter
+            iconName: "maximize-2"
+            text: qsTr("Fullscreen preview (F)")
+            tip: qsTr("View the selected photo full window while culling (F or Escape to exit).")
+            enabled: backend.currentId > 0
+            onClicked: if (root.shell) root.shell.toggleLibraryFullscreen()
+        }
         SliderField {
             visible: root.width > 620 && root.shell.browserMode === "grid"
             anchors.verticalCenter: parent.verticalCenter

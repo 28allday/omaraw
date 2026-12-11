@@ -152,7 +152,7 @@ Item {
             height: parent.height - (versions.visible ? versions.height : 0) - smartNotice.height - (strip.visible ? strip.height : 0)
             Rectangle {
                 id: left
-                visible: !root.lightsOut
+                visible: !root.lightsOut && root.shell.sourceDockVisible
                 anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
                 width: root.shell.sourceDockWidth
                 color: Theme.panelBg
@@ -281,7 +281,7 @@ Item {
             AdjustmentPanel {
                 id: right
                 objectName: "adjustmentPanel"
-                visible: !root.lightsOut
+                visible: !root.lightsOut && root.shell.inspectorVisible
                 anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
                 width: root.shell.inspectorWidth
                 develop: root

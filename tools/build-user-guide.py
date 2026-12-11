@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def guide():
-    source = (ROOT / "src/backend.cpp").read_text()
+    source = "\n".join(p.read_text() for p in sorted((ROOT / "src").glob("backend*.cpp")))
     table = source.split("QVariantList Backend::helpSections() const", 1)[1].split("QVariantList out;", 1)[0]
     pages = re.findall(r'\{"([a-z-]+)", "[^"]+", "[^"]+"\}', table)
     actual = {p.stem for p in (ROOT / "src/help").glob("*.md")}

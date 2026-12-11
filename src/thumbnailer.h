@@ -49,6 +49,8 @@ public:
     // and above `maxBytes` the least recently used thumbnails go until the
     // cache is back under three quarters of it. Returns the files removed.
     static int prune(const QString &cacheDir, qint64 maxBytes);
+    // Highlight sharp in-focus edges in green/cyan for fast culling & live view.
+    static QImage applyFocusPeaking(const QImage &image);
 
 private:
     QString m_cacheDir;

@@ -1,7 +1,9 @@
 #include "captureservice.h"
 #include "displaycolour.h"
+#include "thumbnailer.h"
 #include "capture/gphoto.h"
 #include "capture/transport.h"
+#include <cmath>
 
 #include <QDateTime>
 #include <QDir>
@@ -136,6 +138,7 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
         if (m_listenToBody) listen();
     });
     connect(m_worker, &CaptureTransport::closed, this, [this] {
+        stopSequence();
         m_connected = false; m_disconnecting = false; m_model.clear(); m_port.clear(); m_summary.clear(); m_controls.clear();
         m_canCapture = m_canPreview = m_canConfig = false;
         setLiveView(false);
@@ -151,6 +154,7 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
             m_controlsCommand.clear(); m_controlError.clear();
             emit commandFinished(command, error);
         }
+        if (m_bracketActive && m_bracketWaitingControl) advanceBracketAfterControl();
     });
     connect(m_worker, &CaptureTransport::controlSet, this, [this](const QString &name, const QString &value, const QString &err) {
         m_controlError = err;
@@ -162,6 +166,7 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
             setStatus(tr("Capture failed: %1").arg(err.isEmpty() ? tr("no file came back") : err));
             if (m_listenToBody && !m_disconnecting) m_listenTimer.start(500);
             emit commandFinished(QStringLiteral("capture"), err.isEmpty() ? tr("No file came back") : err);
+            if (m_bracketActive) stopSequence();
             return;
         }
         ++m_shotCount;
@@ -170,6 +175,7 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
         setStatus(err.isEmpty() ? tr("Captured %1").arg(QFileInfo(paths.first()).fileName()) : tr("Saved %1 file(s); camera warning: %2").arg(paths.size()).arg(err));
         for (const QString &p : paths) emit captured(p);
         emit commandFinished(QStringLiteral("capture"), err);
+        if (m_bracketActive) { advanceBracketAfterShot(); return; }
         if (m_listenToBody) listen();
     });
     connect(m_worker, &CaptureTransport::listened, this, [this](const QStringList &paths, const QString &err) {
@@ -216,12 +222,15 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
     connect(&m_frameTimer, &QTimer::timeout, this, &CaptureService::requestFrame);
     m_listenTimer.setSingleShot(true);
     connect(&m_listenTimer, &QTimer::timeout, this, &CaptureService::listen);
+    m_sequenceTimer.setInterval(1000);
+    connect(&m_sequenceTimer, &QTimer::timeout, this, &CaptureService::sequenceTick);
     m_thread.start();
 }
 
 CaptureService::~CaptureService() {
     m_frameTimer.stop();
     m_listenTimer.stop();
+    m_sequenceTimer.stop();
     if (!m_timedOut) {
         QMetaObject::invokeMethod(m_worker, "close", Qt::BlockingQueuedConnection);
         m_thread.quit();
@@ -332,14 +341,198 @@ void CaptureService::capture() {
 }
 
 QString CaptureService::liveSource() const {
-    return m_frame.isNull() ? QString() : QStringLiteral("image://liveview/%1").arg(m_frameSerial);
+    return m_frame.isNull() ? QString() : QStringLiteral("image://liveview/%1%2").arg(m_frameSerial).arg(m_liveFocusPeaking ? QStringLiteral("p") : QString());
+}
+
+void CaptureService::setLiveFocusPeaking(bool on) {
+    if (on == m_liveFocusPeaking) return;
+    m_liveFocusPeaking = on;
+    emit liveViewChanged();
+    if (!m_frame.isNull()) emit frameChanged();
+}
+
+void CaptureService::startIntervalometer(int intervalSec, int count, int delaySec) {
+    if (!m_connected || !m_canCapture || m_disconnecting) {
+        setStatus(tr("Connect a camera with remote shutter support first."));
+        return;
+    }
+    stopSequence();
+    m_intervalSec = qBound(1, intervalSec, 3600);
+    m_intervalTotal = qBound(1, count, 9999);
+    m_intervalRemaining = m_intervalTotal;
+    m_intervalCountdown = qBound(0, delaySec, 300);
+    m_intervalActive = true;
+    m_sequenceStatus = m_intervalCountdown > 0
+        ? tr("Intervalometer starting in %1 s (%2 shots)…").arg(m_intervalCountdown).arg(m_intervalTotal)
+        : tr("Intervalometer: shot 1/%1").arg(m_intervalTotal);
+    emit sequenceChanged();
+    if (m_intervalCountdown == 0) {
+        --m_intervalRemaining;
+        capture();
+        if (m_intervalRemaining <= 0) {
+            m_intervalActive = false;
+            m_sequenceStatus = tr("Intervalometer complete (%1 shot%2).").arg(m_intervalTotal).arg(m_intervalTotal == 1 ? "" : "s");
+            emit sequenceChanged();
+            return;
+        }
+        m_intervalCountdown = m_intervalSec;
+    }
+    m_sequenceTimer.start();
+}
+
+void CaptureService::sequenceTick() {
+    if (!m_intervalActive || !m_connected || m_disconnecting) { stopSequence(); return; }
+    if (m_busy) return; // Wait for the current shot to finish downloading before decrementing.
+    if (m_intervalCountdown > 1) {
+        --m_intervalCountdown;
+        m_sequenceStatus = tr("Intervalometer: next shot in %1 s (%2 left)").arg(m_intervalCountdown).arg(m_intervalRemaining);
+        emit sequenceChanged();
+        return;
+    }
+    --m_intervalRemaining;
+    const int shotNum = m_intervalTotal - m_intervalRemaining;
+    m_sequenceStatus = tr("Intervalometer: shooting %1/%2…").arg(shotNum).arg(m_intervalTotal);
+    emit sequenceChanged();
+    capture();
+    if (m_intervalRemaining <= 0) {
+        m_sequenceTimer.stop();
+        m_intervalActive = false;
+        m_sequenceStatus = tr("Intervalometer complete (%1 shot%2).").arg(m_intervalTotal).arg(m_intervalTotal == 1 ? "" : "s");
+        emit sequenceChanged();
+        return;
+    }
+    m_intervalCountdown = m_intervalSec;
+}
+
+void CaptureService::startBracketing(int shots, double stepEv) {
+    if (!m_connected || !m_canCapture || m_disconnecting) {
+        setStatus(tr("Connect a camera with remote shutter support first."));
+        return;
+    }
+    stopSequence();
+    const int count = shots >= 5 ? 5 : 3;
+    const double step = qBound(0.3, stepEv, 3.0);
+    QVariantMap evCtrl;
+    for (const auto &v : m_controls) {
+        const auto m = v.toMap();
+        const QString name = m.value(QStringLiteral("name")).toString();
+        if ((name == QLatin1String("exposurecompensation") || name == QLatin1String("exposurebiascompensation"))
+            && !m.value(QStringLiteral("readOnly")).toBool() && m.value(QStringLiteral("type")).toInt() == 0) {
+            evCtrl = m;
+            break;
+        }
+    }
+    const QStringList choices = evCtrl.value(QStringLiteral("choices")).toStringList();
+    if (evCtrl.isEmpty() || choices.size() < 3) {
+        m_sequenceStatus = tr("This camera does not expose Exposure Compensation choices for bracketing.");
+        setStatus(m_sequenceStatus);
+        emit sequenceChanged();
+        return;
+    }
+    auto parseEv = [](const QString &text, bool *ok) -> double {
+        QString s = text.trimmed();
+        s.remove(QStringLiteral("EV"), Qt::CaseInsensitive);
+        s = s.trimmed();
+        if (s.contains(QLatin1Char('/'))) {
+            const auto parts = s.split(QLatin1Char('/'));
+            if (parts.size() == 2) {
+                bool ok1 = false, ok2 = false;
+                const double a = parts[0].toDouble(&ok1), b = parts[1].toDouble(&ok2);
+                if (ok1 && ok2 && b != 0.0) { if (ok) *ok = true; return a / b; }
+            }
+        }
+        return s.toDouble(ok);
+    };
+    QList<QPair<double, QString>> parsed;
+    for (const QString &c : choices) {
+        bool ok = false;
+        const double ev = parseEv(c, &ok);
+        if (ok && std::isfinite(ev)) parsed.append({ev, c});
+    }
+    if (parsed.size() < 3) {
+        m_sequenceStatus = tr("Could not parse the camera's Exposure Compensation steps.");
+        setStatus(m_sequenceStatus);
+        emit sequenceChanged();
+        return;
+    }
+    const QString origValue = evCtrl.value(QStringLiteral("value")).toString();
+    bool origOk = false;
+    const double baseEv = parseEv(origValue, &origOk) ? parseEv(origValue, &origOk) : 0.0;
+    auto nearestChoice = [&](double targetEv) -> QString {
+        QString best = parsed.first().second;
+        double bestDist = std::abs(parsed.first().first - targetEv);
+        for (const auto &p : parsed) {
+            const double d = std::abs(p.first - targetEv);
+            if (d < bestDist) { bestDist = d; best = p.second; }
+        }
+        return best;
+    };
+    QStringList targets;
+    const int half = count / 2;
+    for (int i = -half; i <= half; ++i) targets << nearestChoice(baseEv + double(i) * step);
+    m_bracketControlName = evCtrl.value(QStringLiteral("name")).toString();
+    m_bracketOriginalValue = origValue;
+    m_bracketTargets = targets;
+    m_bracketIndex = 0;
+    m_bracketActive = true;
+    m_bracketRestoring = false;
+    m_bracketWaitingControl = true;
+    m_sequenceStatus = tr("Bracketing 1/%1 (%2 EV)…").arg(m_bracketTargets.size()).arg(m_bracketTargets.first());
+    emit sequenceChanged();
+    setControl(m_bracketControlName, m_bracketTargets.first());
+}
+
+void CaptureService::advanceBracketAfterControl() {
+    m_bracketWaitingControl = false;
+    if (!m_bracketActive) return;
+    if (m_bracketRestoring) {
+        m_bracketActive = false; m_bracketRestoring = false;
+        m_sequenceStatus = tr("Bracketing complete (%1 shots). Exposure restored.").arg(m_bracketTargets.size());
+        emit sequenceChanged();
+        if (m_listenToBody) listen();
+        return;
+    }
+    capture();
+}
+
+void CaptureService::advanceBracketAfterShot() {
+    if (!m_bracketActive) return;
+    ++m_bracketIndex;
+    if (m_bracketIndex < m_bracketTargets.size()) {
+        m_bracketWaitingControl = true;
+        m_sequenceStatus = tr("Bracketing %1/%2 (%3 EV)…").arg(m_bracketIndex + 1).arg(m_bracketTargets.size()).arg(m_bracketTargets[m_bracketIndex]);
+        emit sequenceChanged();
+        setControl(m_bracketControlName, m_bracketTargets[m_bracketIndex]);
+    } else {
+        m_bracketRestoring = true;
+        m_bracketWaitingControl = true;
+        m_sequenceStatus = tr("Restoring camera exposure (%1)…").arg(m_bracketOriginalValue);
+        emit sequenceChanged();
+        setControl(m_bracketControlName, m_bracketOriginalValue);
+    }
+}
+
+void CaptureService::stopSequence() {
+    const bool wasActive = m_intervalActive || m_bracketActive;
+    m_sequenceTimer.stop();
+    m_intervalActive = false;
+    m_intervalRemaining = 0;
+    m_bracketActive = false;
+    m_bracketWaitingControl = false;
+    m_bracketRestoring = false;
+    if (wasActive) {
+        m_sequenceStatus = tr("Sequence stopped.");
+        emit sequenceChanged();
+    }
 }
 
 QImage LiveViewProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     Q_UNUSED(id) Q_UNUSED(requestedSize)
-    const QImage img = m_svc->frameCopy();
+    QImage img = m_svc->frameCopy();
     if (size) *size = img.size();
-    return DisplayColour::instance().convert(img);
+    img = DisplayColour::instance().convert(img);
+    if (m_svc->liveFocusPeaking() && !img.isNull()) img = Thumbnailer::applyFocusPeaking(img);
+    return img;
 }
 
 void CaptureService::setSessionFolder(const QString &pathOrUrl) {

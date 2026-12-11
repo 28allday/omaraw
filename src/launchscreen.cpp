@@ -120,5 +120,10 @@ int LaunchScreen::run() {
         });
     }
     const int result = loop.exec();
-    return window->property("confirmed").toBool() ? Continue : result;
+    const bool confirmed = window->property("confirmed").toBool();
+    if (confirmed && window->property("skipNextTime").toBool()) {
+        settings.setValue(QStringLiteral("launch/showAtStartup"), false);
+        settings.sync();
+    }
+    return confirmed ? Continue : result;
 }

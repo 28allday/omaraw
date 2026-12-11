@@ -11,6 +11,7 @@ C.ApplicationWindow {
     property bool reduceMotion: false
     property bool softwareInterface: false
     property bool confirmed: false
+    property bool skipNextTime: false
     property bool firstFramePresented: false
     property bool playbackReady: false
     property url videoComponent: "LaunchVideo.qml"
@@ -183,6 +184,38 @@ C.ApplicationWindow {
                         font.family: root.launchFamily; font.pixelSize: 12
                     }
                     Text { text: "+"; color: root.accent; font.family: root.launchFamily; font.pixelSize: 12 }
+                }
+            }
+            C.AbstractButton {
+                id: skipButton
+                objectName: "launchSkipCheckbox"
+                x: 170; y: 24; width: 170; height: 24
+                hoverEnabled: true; focusPolicy: Qt.TabFocus
+                Accessible.role: Accessible.CheckBox
+                Accessible.checked: root.skipNextTime
+                Accessible.name: qsTr("Don't show at startup")
+                onClicked: root.skipNextTime = !root.skipNextTime
+                contentItem: Row {
+                    spacing: 6
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 13; height: 13; radius: 2
+                        color: root.skipNextTime ? root.accent : "transparent"
+                        border.width: 1
+                        border.color: root.skipNextTime || skipButton.hovered || skipButton.visualFocus ? root.accent : root.muted
+                        Text {
+                            anchors.centerIn: parent
+                            visible: root.skipNextTime
+                            text: "✓"; color: "#10232d"
+                            font.family: root.launchFamily; font.pixelSize: 10; font.bold: true
+                        }
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Skip at startup")
+                        color: skipButton.hovered || skipButton.visualFocus ? root.ink : root.muted
+                        font.family: root.launchFamily; font.pixelSize: 12
+                    }
                 }
             }
             C.Button {

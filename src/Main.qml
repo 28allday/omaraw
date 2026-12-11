@@ -54,7 +54,26 @@ C.ApplicationWindow {
     // and lights out, which leaves the picture alone on black until Escape.
     property string viewerBackground: "dark"
     property bool lightsOut: false
-    onWorkspaceChanged: if (workspace !== "Develop") { lightsOut = false; cancelHoldKey() }
+    property bool libraryFullscreen: false
+    function toggleLibraryFullscreen() {
+        if (workspace !== "Library" || libraryBrowsing || backend.currentId <= 0) return
+        libraryFullscreen = !libraryFullscreen
+    }
+    function toggleSidePanels() {
+        const anyOpen = sourceDockVisible || inspectorVisible
+        sourceDockVisible = !anyOpen
+        inspectorVisible = !anyOpen
+    }
+    function toggleAllPanels() {
+        const anyOpen = sourceDockVisible || inspectorVisible || filmstripVisible
+        sourceDockVisible = !anyOpen
+        inspectorVisible = !anyOpen
+        filmstripVisible = !anyOpen
+    }
+    onWorkspaceChanged: {
+        if (workspace !== "Develop") { lightsOut = false; cancelHoldKey() }
+        if (workspace !== "Library") libraryFullscreen = false
+    }
     Settings {
         category: "shell"
         property alias viewerBackground: win.viewerBackground
@@ -100,7 +119,7 @@ C.ApplicationWindow {
     function newCatalog() { newCatalogDialog.open() }
     // Reopens this window on another catalog, asking first if work is running.
     function switchCatalog(path) {
-        if (backend.importing || engine.exporting || engine.offlineBusy || engine.ai.busy || engine.denoise.busy) {
+        if (backend.importing || backend.hdrBusy || engine.exporting || engine.offlineBusy || engine.ai.busy || engine.denoise.busy || engine.denoise.batchBusy) {
             switchBusyDialog.pending = path
             switchBusyDialog.open()
             return
@@ -642,16 +661,96 @@ C.ApplicationWindow {
             }
         }
     }
+    C.Popup {
+        id: batchDenoiseDialog
+        objectName: "batchDenoiseDialog"
+        modal: true
+        anchors.centerIn: parent
+        width: 380; padding: Theme.s4
+        background: Rectangle { color: Theme.panelRaised; border.width: Theme.hairline; border.color: Theme.borderStrong; radius: Theme.rMenu }
+        property double strength: 0.6
+        property bool useGpu: true
+        Column {
+            width: parent.width; spacing: Theme.s3
+            Text { text: qsTr("Batch AI Denoise"); font.family: Theme.fontFamily; font.pixelSize: Theme.fsHeading; font.weight: Theme.wHeading; color: Theme.textPrimary }
+            Text {
+                width: parent.width; wrapMode: Text.WordWrap
+                text: qsTr("Denoise %1 selected photo(s) in the background. Each online RAW creates a separate editable DNG stacked beside the untouched original.").arg(Math.max(1, backend.selectedCount))
+                font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
+            }
+            SliderField {
+                width: parent.width; stacked: true
+                label: qsTr("Strength"); from: 0; to: 100; stepSize: 1; decimals: 0; suffix: " %"
+                value: batchDenoiseDialog.strength * 100
+                onEditingFinished: v => batchDenoiseDialog.strength = v / 100
+            }
+            CheckField {
+                width: parent.width; text: qsTr("Use GPU when faster"); checkable: false
+                checked: batchDenoiseDialog.useGpu
+                onClicked: batchDenoiseDialog.useGpu = !batchDenoiseDialog.useGpu
+            }
+            Row {
+                anchors.right: parent.right; spacing: Theme.s2
+                ToolButton { text: qsTr("Cancel"); showLabel: true; onClicked: batchDenoiseDialog.close() }
+                ToolButton {
+                    objectName: "startBatchDenoise"
+                    text: qsTr("Start Batch Denoise"); showLabel: true
+                    onClicked: {
+                        backend.batchDenoiseSelection(batchDenoiseDialog.strength, batchDenoiseDialog.useGpu ? "auto" : "cpu", 0)
+                        batchDenoiseDialog.close()
+                    }
+                }
+            }
+        }
+    }
+    C.Popup {
+        id: hdrMergeDialog
+        objectName: "hdrMergeDialog"
+        modal: true
+        anchors.centerIn: parent
+        width: 380; padding: Theme.s4
+        background: Rectangle { color: Theme.panelRaised; border.width: Theme.hairline; border.color: Theme.borderStrong; radius: Theme.rMenu }
+        property bool alignFrames: true
+        Column {
+            width: parent.width; spacing: Theme.s3
+            Text { text: qsTr("Merge to HDR DNG"); font.family: Theme.fontFamily; font.pixelSize: Theme.fsHeading; font.weight: Theme.wHeading; color: Theme.textPrimary }
+            Text {
+                width: parent.width; wrapMode: Text.WordWrap
+                text: qsTr("Merge %1 selected bracketed photos into a 32-bit float Linear DNG with full highlight headroom. The merged DNG is stacked beside the untouched originals.").arg(backend.selectedCount)
+                font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
+            }
+            CheckField {
+                width: parent.width; text: qsTr("Auto-align handheld frames"); checkable: false
+                checked: hdrMergeDialog.alignFrames
+                onClicked: hdrMergeDialog.alignFrames = !hdrMergeDialog.alignFrames
+            }
+            Row {
+                anchors.right: parent.right; spacing: Theme.s2
+                ToolButton { text: qsTr("Cancel"); showLabel: true; onClicked: hdrMergeDialog.close() }
+                ToolButton {
+                    objectName: "startHdrMerge"
+                    text: qsTr("Merge HDR"); showLabel: true
+                    onClicked: {
+                        backend.mergeHdrSelection(hdrMergeDialog.alignFrames)
+                        hdrMergeDialog.close()
+                    }
+                }
+            }
+        }
+    }
     ContextMenu {
         id: cardMenu
         objectName: "photoContextMenu"
         implicitWidth: 270
         MenuAction { text: qsTr("Open in Loupe"); iconName: "image"; shortcut: "E"; onTriggered: win.browserMode = "loupe" }
+        MenuAction { text: qsTr("Fullscreen Preview"); iconName: "maximize-2"; shortcut: "F"; onTriggered: win.toggleLibraryFullscreen() }
         MenuAction { text: qsTr("Develop"); iconName: "sliders-horizontal"; shortcut: "Ctrl+2"; onTriggered: win.workspace = "Develop" }
         C.MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.border } }
         MenuAction { objectName: "photoCopySettings"; text: qsTr("Copy Settings…"); iconName: "copy"; shortcut: "Ctrl+Alt+C"; enabled: engine.ready && backend.currentId > 0; onTriggered: win.copySettings() }
         MenuAction { objectName: "photoPasteSettings"; text: qsTr("Paste Settings"); iconName: "copy"; shortcut: "Ctrl+Alt+V"; enabled: engine.ready && engine.hasSettingsClipboard && backend.selectedCount > 0; onTriggered: win.pasteSettings() }
         MenuAction { objectName: "photoSyncSettings"; text: qsTr("Sync Settings…"); iconName: "arrow-left-right"; shortcut: "Ctrl+Alt+S"; enabled: engine.ready && backend.currentId > 0 && backend.selectedCount > 1; onTriggered: win.syncSettings() }
+        MenuAction { objectName: "batchDenoiseAction"; text: qsTr("Batch AI Denoise…"); iconName: "sparkles"; enabled: engine.denoise.installed && (backend.selectedCount > 0 || backend.currentId > 0); onTriggered: batchDenoiseDialog.open() }
+        MenuAction { objectName: "mergeHdrAction"; text: qsTr("Merge to HDR DNG…"); iconName: "layers"; enabled: backend.selectedCount >= 2 && backend.selectedCount <= 9 && !backend.hdrBusy; onTriggered: hdrMergeDialog.open() }
         C.MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.border } }
         ContextMenu {
             title: qsTr("Stacks")
@@ -696,6 +795,7 @@ C.ApplicationWindow {
         spacing: 0
         AppTitleBar {
             id: titleBar
+            visible: !win.libraryFullscreen
             width: parent.width
             target: win
             shell: win
@@ -703,15 +803,51 @@ C.ApplicationWindow {
         }
         Item {
             width: parent.width
-            height: parent.height - titleBar.height - statusBar.height
-            LibraryWorkspace { id: libraryWs; objectName: "libraryWorkspace"; anchors.fill: parent; shell: win; visible: win.workspace === "Library" }
+            height: parent.height - (titleBar.visible ? titleBar.height : 0) - (statusBar.visible ? statusBar.height : 0)
+            LibraryWorkspace { id: libraryWs; objectName: "libraryWorkspace"; anchors.fill: parent; shell: win; visible: win.workspace === "Library" && !win.libraryFullscreen }
             DevelopWorkspace { id: developWs; anchors.fill: parent; shell: win; visible: win.workspace === "Develop" }
             CaptureWorkspace { anchors.fill: parent; shell: win; visible: win.workspace === "Capture" }
             OutputWorkspace { anchors.fill: parent; shell: win; visible: win.workspace === "Output" }
+            Rectangle {
+                id: libraryFullscreenOverlay
+                objectName: "libraryFullscreenOverlay"
+                anchors.fill: parent
+                visible: win.libraryFullscreen && win.workspace === "Library"
+                color: "#000000"
+                z: 40
+                LoupeView {
+                    anchors.fill: parent
+                    visible: parent.visible
+                    color: "#000000"
+                    previewObjectName: "fullscreenPreviewImage"
+                }
+                Rectangle {
+                    anchors.top: parent.top; anchors.right: parent.right; anchors.margins: Theme.s3
+                    width: fsHint.implicitWidth + Theme.s3 * 2; height: Theme.hControl
+                    radius: Theme.rControl; color: Theme.scrim
+                    Row {
+                        id: fsHint
+                        anchors.centerIn: parent; spacing: Theme.s2
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: backend.currentFilename
+                            textFormat: Text.PlainText
+                            font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textPrimary
+                        }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("F or Esc to exit")
+                            font.family: Theme.monoFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
+                        }
+                    }
+                }
+            }
         }
         StatusBar {
             id: statusBar
+            visible: !win.libraryFullscreen
             width: parent.width
+            shell: win
             message: backend.statusMessage
             browseInfo: win.libraryBrowsing ? ({ count: libraryWs.importWorkspace.preview.count || 0, selected: libraryWs.importWorkspace.selectedCount, name: libraryWs.importWorkspace.photoBrowser.current ? libraryWs.importWorkspace.photoBrowser.current.name : "" }) : null
         }
@@ -741,6 +877,9 @@ C.ApplicationWindow {
         { id: "loupe", keys: "E", label: qsTr("Loupe"), group: qsTr("Library"), action: () => win.showPhotos("loupe") },
         { id: "compare", keys: "C", label: qsTr("Compare"), group: qsTr("Library"), action: () => win.browserMode = "compare" },
         { id: "survey", keys: "N", label: qsTr("Survey"), group: qsTr("Library"), action: () => win.browserMode = "survey" },
+        { id: "fullscreenPhoto", keys: "F", label: qsTr("Fullscreen photo preview"), group: qsTr("Library"), scope: "Library", action: () => win.toggleLibraryFullscreen() },
+        { id: "toggleSidePanels", keys: "Tab", label: qsTr("Show or hide side panels"), group: qsTr("General"), action: () => win.toggleSidePanels() },
+        { id: "toggleAllPanels", keys: "Shift+Tab", label: qsTr("Show or hide all panels"), group: qsTr("General"), action: () => win.toggleAllPanels() },
         { id: "next", keys: "Right", label: qsTr("Next photo"), group: qsTr("Library"), action: () => libraryWs.stepPhoto(1) },
         { id: "previous", keys: "Left", label: qsTr("Previous photo"), group: qsTr("Library"), action: () => libraryWs.stepPhoto(-1) },
         { id: "extendNext", keys: "Shift+Right", label: qsTr("Add the next photo to the selection"), group: qsTr("Library"), when: () => !libraryWs.reviewing, action: () => backend.extendSelection(1) },
@@ -799,6 +938,7 @@ C.ApplicationWindow {
         if (win.libraryBrowsing && e.group !== qsTr("General") && ["grid", "loupe", "next", "previous", "selectAll", "selectNone"].indexOf(e.id) < 0) return false
         if (win.libraryBrowsing && e.id === "export") return false
         if (e.scope === "Develop" && win.workspace !== "Develop") return false
+        if (e.scope === "Library" && win.workspace !== "Library") return false
         return e.when ? e.when() : true
     }
     Repeater {
@@ -819,7 +959,7 @@ C.ApplicationWindow {
         }
     }
     // A text field keeps its own Escape (clear, then let go of the focus).
-    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; enabled: !win.typing && !titleBar.menuOpen && !commandPalette.visible && !shortcutsDialog.visible && !helpDialog.visible; onActivated: { if (win.lightsOut) win.lightsOut = false; else if (win.workspace === "Develop" && engine.scopeExpanded) engine.scopeExpanded = false; else if (win.workspace === "Develop" && engine.cropMode) engine.cropMode = false; else if (win.workspace === "Develop" && developWs.leaveTool()) {} else if (win.libraryBrowsing) libraryWs.showPhotos("grid"); else if (win.browserMode === "loupe") win.browserMode = "grid" } }
+    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; enabled: !win.typing && !titleBar.menuOpen && !commandPalette.visible && !shortcutsDialog.visible && !helpDialog.visible; onActivated: { if (win.libraryFullscreen) win.libraryFullscreen = false; else if (win.lightsOut) win.lightsOut = false; else if (win.workspace === "Develop" && engine.scopeExpanded) engine.scopeExpanded = false; else if (win.workspace === "Develop" && engine.cropMode) engine.cropMode = false; else if (win.workspace === "Develop" && developWs.leaveTool()) {} else if (win.libraryBrowsing) libraryWs.showPhotos("grid"); else if (win.browserMode === "loupe") win.browserMode = "grid" } }
 
     // Hold to peek: a tap toggles the view, a press held past 300 ms shows
     // it only while the key is down. Keys arrive from the application
