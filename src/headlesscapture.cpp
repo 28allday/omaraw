@@ -60,7 +60,7 @@ QString HeadlessCapture::wait(const QString &command, const std::function<void()
     });
     QTimer timer; timer.setSingleShot(true); connect(&timer,&QTimer::timeout,&loop,&QEventLoop::quit);
     start(); timer.start(timeout); if (!done) loop.exec(); disconnect(connection);
-    if (!done) { m_timedOut=true; return tr("Camera command %1 did not finish within %2 seconds.").arg(command).arg(timeout/1000); }
+    if (!done) { m_timedOut=true; m_service.markTimedOut(); return tr("Camera command %1 did not finish within %2 seconds.").arg(command).arg(timeout/1000); }
     return error;
 }
 QVariantMap HeadlessCapture::refresh() {
@@ -126,6 +126,6 @@ QVariantMap HeadlessCapture::listen(int seconds) {
         QCoreApplication::processEvents(QEventLoop::AllEvents,20); QThread::msleep(5);
     }
     disconnect(connection);
-    if(m_service.listening()) { m_timedOut=true; error=tr("The pending camera listen did not stop."); }
+    if(m_service.listening()) { m_timedOut=true; m_service.markTimedOut(); error=tr("The pending camera listen did not stop."); }
     return answer(error);
 }

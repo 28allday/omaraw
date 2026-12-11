@@ -17,8 +17,10 @@ int oma_engine_mask_coordinates(int imgid,float *xy,int count,int forward) {
     const float iw=cache->dev.image_storage.width,ih=cache->dev.image_storage.height;
     if(iw<=0 || ih<=0 || width<=0 || height<=0)return -1;
     for(int i=0;i<count*2;++i)xy[i]*=forward?(i%2?ih:iw):(i%2?height:width);
-    if(forward)dt_dev_distort_transform_plus(&cache->dev,&cache->pipe,0,DT_DEV_TRANSFORM_DIR_ALL,xy,count);
-    else dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,0,DT_DEV_TRANSFORM_DIR_ALL,xy,count);
+    const gboolean ok=forward
+        ? dt_dev_distort_transform_plus(&cache->dev,&cache->pipe,0,DT_DEV_TRANSFORM_DIR_ALL,xy,count)
+        : dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,0,DT_DEV_TRANSFORM_DIR_ALL,xy,count);
+    if(!ok) return -1;
     for(int i=0;i<count*2;++i) {xy[i]/=forward?(i%2?height:width):(i%2?ih:iw);if(!isfinite(xy[i]))return -1;}
     return 0;
 }
@@ -35,7 +37,7 @@ int oma_engine_spot_set_scale(int imgid,int index,int scale) {
     if(!m || !spot_entry(m,index,&form) || !form)return -1;
     rt_form_data *f=rt_forms_of(m);const int i=rt_index_of(m,form->formid);if(!f || i<0)return -1;
     f[i].scale=scale;
-    dt_dev_add_history_item_ext(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);return 0;
+    oma_add_history_item(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);return 0;
 }
 int oma_engine_spot_add_drawn(int imgid,int algorithm,int shape,const float *xy,int count,float radius,float border,float sx,float sy,int scale) {
     if(!xy || count<1 || count>2048 || (shape!=1 && shape!=3 && shape!=4) || (shape==4 && count<3)
@@ -47,15 +49,20 @@ int oma_engine_spot_add_drawn(int imgid,int algorithm,int shape,const float *xy,
     dt_masks_form_t *group=retouch_group(m,1);if(!group)return -1;
     const int kind=shape==1?DT_MASKS_CIRCLE:shape==3?DT_MASKS_BRUSH:DT_MASKS_PATH;
     dt_masks_form_t *form=dt_masks_create(kind|((algorithm<=2)?DT_MASKS_CLONE:DT_MASKS_NON_CLONE));
+    if(!form)return -1;
     if(shape==1)fill_shape(form,1,xy[0],xy[1],radius,border,0);
     else for(int i=0;i<count;++i) {
         if(shape==3) {
-            dt_masks_point_brush_t *p=calloc(1,sizeof *p);p->corner[0]=xy[i*2];p->corner[1]=xy[i*2+1];
+            dt_masks_point_brush_t *p=calloc(1,sizeof *p);
+            if(!p) { dt_masks_free_form(form); return -1; }
+            p->corner[0]=xy[i*2];p->corner[1]=xy[i*2+1];
             p->ctrl1[0]=p->ctrl1[1]=p->ctrl2[0]=p->ctrl2[1]=-1;
             p->border[0]=p->border[1]=radius;p->hardness=fmaxf(.05f,1-border/radius);p->density=1;p->state=DT_MASKS_POINT_STATE_NORMAL;
             form->points=g_list_append(form->points,p);
         } else {
-            dt_masks_point_path_t *p=calloc(1,sizeof *p);p->corner[0]=xy[i*2];p->corner[1]=xy[i*2+1];
+            dt_masks_point_path_t *p=calloc(1,sizeof *p);
+            if(!p) { dt_masks_free_form(form); return -1; }
+            p->corner[0]=xy[i*2];p->corner[1]=xy[i*2+1];
             memcpy(p->ctrl1,p->corner,sizeof p->ctrl1);memcpy(p->ctrl2,p->corner,sizeof p->ctrl2);
             p->border[0]=p->border[1]=border;p->state=DT_MASKS_POINT_STATE_USER;form->points=g_list_append(form->points,p);
         }
@@ -63,12 +70,14 @@ int oma_engine_spot_add_drawn(int imgid,int algorithm,int shape,const float *xy,
     if(shape==3)brush_init_ctrl_points(form);
     form->source[0]=sx;form->source[1]=sy;
     snprintf(form->name,sizeof form->name,"Retouch %d",(int)g_list_length(group->points)+1);
+    dt_masks_point_group_t *entry=calloc(1,sizeof *entry);
+    if(!entry) { dt_masks_free_form(form); return -1; }
     g_dev.forms=g_list_append(g_dev.forms,form);
-    dt_masks_point_group_t *entry=calloc(1,sizeof *entry);entry->formid=form->formid;entry->parentid=group->formid;entry->state=DT_MASKS_STATE_USE;entry->opacity=1;
+    entry->formid=form->formid;entry->parentid=group->formid;entry->state=DT_MASKS_STATE_USE;entry->opacity=1;
     group->points=g_list_append(group->points,entry);const int index=g_list_length(group->points)-1;
     rt_fill(&forms[slot],form->formid,algorithm,10,0);forms[slot].scale=scale;
     ++g_dev.focus_hash;m->enabled=TRUE;
-    dt_dev_add_masks_history_item_ext(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);reload();return index;
+    oma_add_masks_history_item(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);reload();return index;
 }
 // This layout is checked against the pinned module's introspection before use.
 typedef struct {
@@ -125,7 +134,7 @@ int oma_engine_liquify_set(int imgid, const float *warps, int count, int enabled
         if(hypotf(n->radius[0]-n->point[0],n->radius[1]-n->point[1])<.5f) return -1;
     }
     memcpy(nodes,next,sizeof next); m->enabled=enabled && count>0;
-    dt_dev_add_history_item_ext(&g_dev,m,m->enabled,TRUE); dt_dev_write_history(&g_dev);
+    oma_add_history_item(&g_dev,m,m->enabled,TRUE); dt_dev_write_history(&g_dev);
     return 0;
 }
 int oma_engine_liquify_add(int imgid, int type, float x, float y, float dx, float dy, float radius, float strength) {
@@ -135,17 +144,20 @@ int oma_engine_liquify_add(int imgid, int type, float x, float y, float dx, floa
     if(type<0 || type>2 || !isfinite(x) || !isfinite(y) || !isfinite(dx) || !isfinite(dy)
         || !isfinite(radius) || !isfinite(strength) || x<0 || x>1 || y<0 || y>1 || radius<.001f || radius>.5f || strength<0 || strength>1) return -1;
     oma_preview_cache *cache=prepare_geometry_preview(imgid,0);
-    if(!cache) return -1;
+    if(!cache || load(imgid)) return -1;
     const float w=cache->pipe.processed_width,h=cache->pipe.processed_height;
+    const float iw=g_dev.image_storage.width,ih=g_dev.image_storage.height;
+    if(w<=0 || h<=0 || iw<=0 || ih<=0) return -1;
     const float r=radius*fminf(w,h);
     float points[6]={x*w,y*h,x*w+dx*w*strength,y*h+dy*h*strength,x*w+r,y*h};
     if(type) { points[2]=points[0]+r*strength*.5f; points[3]=points[1]; }
     dt_iop_module_t *m=find_module("liquify");
+    if(!m) return -1;
     // Follow darktable's path editor: coordinates exclude Liquify's own warp.
-    dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,m->iop_order,DT_DEV_TRANSFORM_DIR_FORW_EXCL,points,3);
-    dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,m->iop_order,DT_DEV_TRANSFORM_DIR_BACK_EXCL,points,3);
+    if(!dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,m->iop_order,DT_DEV_TRANSFORM_DIR_FORW_EXCL,points,3)
+        || !dt_dev_distort_backtransform_plus(&cache->dev,&cache->pipe,m->iop_order,DT_DEV_TRANSFORM_DIR_BACK_EXCL,points,3)) return -1;
     float *v=warps+n*8; v[0]=type;
-    for(int k=0;k<6;++k) v[k+1]=points[k]/(k%2?g_dev.image_storage.height:g_dev.image_storage.width);
+    for(int k=0;k<6;++k) v[k+1]=points[k]/(k%2?ih:iw);
     v[7]=.5f;
     ++g_dev.focus_hash;
     return oma_engine_liquify_set(imgid,warps,n+1,1);
@@ -201,5 +213,5 @@ int oma_engine_levels_set(int imgid,int channel,float black,float middle,float w
     float *v=numeric_field(m,field,&f);
     if(!v || f->header.type!=DT_INTROSPECTION_TYPE_ARRAY || f->Array.count!=3) return -1;
     v[0]=black;v[1]=middle;v[2]=white;
-    dt_dev_add_history_item_ext(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);return 0;
+    oma_add_history_item(&g_dev,m,TRUE,TRUE);dt_dev_write_history(&g_dev);return 0;
 }

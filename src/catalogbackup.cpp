@@ -115,9 +115,10 @@ QString sharedEngineConfig(const QString &configBase) {
         QLockFile inUse(former + QStringLiteral("/.omaraw-lock"));
         inUse.setStaleLockTime(0);
         if (!inUse.tryLock(0)) return former;   // an older OmaRAW has it open; move it next time
+        // Keep inUse locked across the rename so no racing instance can acquire it.
+        if (!QDir().rename(former, current)) return former;
     }
-    QFile::remove(former + QStringLiteral("/.omaraw-lock"));
-    if (!QDir().rename(former, current)) return former;
+    QFile::remove(current + QStringLiteral("/.omaraw-lock"));
     if (!QFile::link(current, former)) qWarning() << "engine settings moved to" << current << "but no link was left at" << former;
     return current;
 }
@@ -137,7 +138,12 @@ bool snapshot(const QString &source, const QString &destination, QString *error)
     // SQLite's backup API includes committed WAL pages, unlike copying the
     // .db file. The caller holds OmaRAW's writers idle across the bundle.
     sqlite3_backup *backup = sqlite3_backup_init(dst.get(), "main", src.get(), "main");
-    const int rc = backup ? sqlite3_backup_step(backup, -1) : SQLITE_ERROR;
+    int rc = backup ? SQLITE_OK : SQLITE_ERROR;
+    for (int tries = 0; backup && tries < 200; ++tries) {
+        rc = sqlite3_backup_step(backup, -1);
+        if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) break;
+        sqlite3_sleep(25);
+    }
     const int finished = backup ? sqlite3_backup_finish(backup) : SQLITE_ERROR;
     if (rc != SQLITE_DONE || finished != SQLITE_OK) {
         fail(error, QStringLiteral("Snapshot of %1 failed: %2").arg(source, QString::fromUtf8(sqlite3_errmsg(dst.get()))));
@@ -214,7 +220,9 @@ QString create(const QString &catalog, const QString &destination, QString *erro
             QFile repair(info.absoluteFilePath());
             if(!repair.open(QIODevice::ReadOnly)) {fail(error,QStringLiteral("Cannot read saved AI repair"));return {};}
             const QByteArray header=repair.read(96),parent=header.mid(32,64).split('\0').first();
-            if(header.size()!=96 || !header.startsWith("OREPAIR1") || (!parent.isEmpty() && !QFileInfo::exists(repairsRoot+"/"+QString::fromLatin1(parent)+".orp"))) {
+            const QString parentName = parent.isEmpty() ? QString() : QStringLiteral("repairs/") + QString::fromLatin1(parent) + QStringLiteral(".orp");
+            if(header.size()!=96 || !header.startsWith("OREPAIR1")
+               || (!parent.isEmpty() && (!managedRepair(parentName) || !QFileInfo::exists(repairsRoot+"/"+QString::fromLatin1(parent)+".orp")))) {
                 fail(error,QStringLiteral("The saved AI repair history is incomplete"));return {};
             }
             QDir().mkpath(staging.path()+"/repairs");

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -96,7 +97,10 @@ QImage iccLinear(const QImage &image) {
     const Profile source(image.colorSpace().iccProfile()), target(QColorSpace(QColorSpace::SRgbLinear).iccProfile());
     cmsHTRANSFORM t = source.handle && target.handle ? cmsCreateTransform(source.handle, TYPE_RGBA_FLT,
         target.handle, TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOOPTIMIZE) : nullptr;
-    if (!t) throw std::runtime_error("Cannot convert the photograph's ICC profile to linear Rec.709.");
+    if (!t) {
+        qWarning() << "Cannot convert photograph ICC profile to linear Rec.709; falling back to sRGB decode.";
+        return apply(std::move(out), bundle().decode);
+    }
     for (int y = 0; y < out.height(); ++y) cmsDoTransform(t, out.constScanLine(y), out.scanLine(y), out.width());
     cmsDeleteTransform(t);
     return out;
@@ -115,10 +119,10 @@ OCIO::MatrixTransformRcPtr colorants(cmsHPROFILE profile) {
 }
 OCIO::ConstCPUProcessorRcPtr outputProcessor(int profile, const QByteArray &source, const QByteArray &target) {
     static QMutex mutex;
-    static QHash<QString, OCIO::ConstCPUProcessorRcPtr> cache;
+    static QCache<QString, OCIO::ConstCPUProcessorRcPtr> cache(64);
     const QString key = QString::number(profile) + sha(source) + sha(target);
     QMutexLocker lock(&mutex);
-    if (cache.contains(key)) return cache.value(key);
+    if (const auto *cached = cache.object(key)) return *cached;
     const Profile input(source), output(target);
     if (!input.handle || !output.handle) throw std::runtime_error("Missing standard output profile.");
     auto group = OCIO::GroupTransform::Create();
@@ -139,7 +143,7 @@ OCIO::ConstCPUProcessorRcPtr outputProcessor(int profile, const QByteArray &sour
     }
     // darktable's DT_COLORSPACE_PROPHOTO_RGB is LINEAR ProPhoto (gamma 1).
     const auto cpu = bundle().config->getProcessor(group)->getDefaultCPUProcessor();
-    cache.insert(key, cpu);
+    cache.insert(key, new OCIO::ConstCPUProcessorRcPtr(cpu), 1);
     return cpu;
 }
 }
@@ -319,7 +323,7 @@ extern "C" void oma_colour_stage(const float *input, float *output, int w, int h
         if (matrix) hash.addData(QByteArrayView(reinterpret_cast<const char *>(matrix), 12 * sizeof(float)));
         bool nonlinear = false;
         for (int c = 0; c < 3; ++c) {
-            const char enabled = curves && curves[c] && lutsize > 1 && curves[c][0] >= 0.f;
+            const char enabled = curves && curves[c] && coeffs && lutsize > 1 && curves[c][0] >= 0.f;
             hash.addData(QByteArrayView(&enabled, 1));
             if (enabled) {
                 nonlinear = true;
@@ -330,47 +334,61 @@ extern "C" void oma_colour_stage(const float *input, float *output, int w, int h
         static QMutex mutex;
         // Account for three 65536-float shapers; bounded across large catalogs.
         static QCache<QByteArray, OCIO::ConstCPUProcessorRcPtr> processors(32 * 1024);
+        const QByteArray key = hash.result();
         OCIO::ConstCPUProcessorRcPtr cpu;
         {
             QMutexLocker lock(&mutex);
-            const QByteArray key = hash.result();
+            if (const auto *cached = processors.object(key)) cpu = *cached;
+        }
+        if (!cpu) {
+            auto group = OCIO::GroupTransform::Create();
+            OCIO::Lut1DTransformRcPtr shaper;
+            if (nonlinear) {
+                // A half-domain LUT is sampled over negative and HDR values,
+                // not a [0,1] table that clips highlights. OCIO interpolates
+                // the shaper on float pixels; linear profiles use no LUT.
+                shaper = OCIO::Lut1DTransform::Create(65536, true);
+                shaper->setInterpolation(OCIO::INTERP_LINEAR);
+                for (unsigned i = 0; i < 65536; ++i) {
+                    const int exponent = int((i >> 10) & 31), mantissa = int(i & 1023);
+                    if (exponent == 31 && mantissa != 0) {
+                        shaper->setValue(i, 0.f, 0.f, 0.f);
+                        continue;
+                    }
+                    float x = exponent == 31 ? 65504.f : exponent == 0 ? std::ldexp(float(mantissa), -24)
+                        : std::ldexp(1.f + float(mantissa)/1024.f, exponent - 15);
+                    if (i & 32768) x = -x;
+                    float values[3];
+                    for (int c = 0; c < 3; ++c) {
+                        if (!curves[c] || curves[c][0] < 0.f) { values[c] = x; continue; }
+                        if (x < 1.f) {
+                            const float position = std::max(0.f, x) * (lutsize - 1);
+                            const int index = std::min(lutsize - 2, int(position));
+                            const float f = position - index;
+                            values[c] = curves[c][index] * (1.f - f) + curves[c][index + 1] * f;
+                        } else {
+                            const float base = x * coeffs[c*3];
+                            const float outVal = base > 0.f ? coeffs[c*3+1] * std::pow(base, coeffs[c*3+2]) : 0.f;
+                            values[c] = std::isfinite(outVal) ? outVal
+                                : (std::isnan(outVal) ? 0.f : (outVal < 0.f ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max()));
+                        }
+                    }
+                    shaper->setValue(i, values[0], values[1], values[2]);
+                }
+            }
+            if (shaper && curvesBefore) group->appendTransform(shaper);
+            if (matrix) {
+                auto m = OCIO::MatrixTransform::Create();
+                double values[] = {matrix[0],matrix[1],matrix[2],0, matrix[4],matrix[5],matrix[6],0,
+                                   matrix[8],matrix[9],matrix[10],0, 0,0,0,1};
+                m->setMatrix(values); group->appendTransform(m);
+            }
+            if (shaper && !curvesBefore) group->appendTransform(shaper);
+            const auto built = bundle().config->getProcessor(group)->getDefaultCPUProcessor();
+            QMutexLocker lock(&mutex);
             if (const auto *cached = processors.object(key)) cpu = *cached;
             else {
-                auto group = OCIO::GroupTransform::Create();
-                OCIO::Lut1DTransformRcPtr shaper;
-                if (nonlinear) {
-                    // A half-domain LUT is sampled over negative and HDR values,
-                    // not a [0,1] table that clips highlights. OCIO interpolates
-                    // the shaper on float pixels; linear profiles use no LUT.
-                    shaper = OCIO::Lut1DTransform::Create(65536, true);
-                    shaper->setInterpolation(OCIO::INTERP_LINEAR);
-                    for (unsigned i = 0; i < 65536; ++i) {
-                        const int exponent = int((i >> 10) & 31), mantissa = int(i & 1023);
-                        float x = exponent == 31 ? 65504.f : exponent == 0 ? std::ldexp(float(mantissa), -24)
-                            : std::ldexp(1.f + float(mantissa)/1024.f, exponent - 15);
-                        if (i & 32768) x = -x;
-                        float values[3];
-                        for (int c = 0; c < 3; ++c) {
-                            if (!curves[c] || curves[c][0] < 0.f) { values[c] = x; continue; }
-                            if (x < 1.f) {
-                                const float position = std::max(0.f, x) * (lutsize - 1);
-                                const int index = std::min(lutsize - 2, int(position));
-                                const float f = position - index;
-                                values[c] = curves[c][index] * (1.f - f) + curves[c][index + 1] * f;
-                            } else values[c] = coeffs[c*3+1] * std::pow(x * coeffs[c*3], coeffs[c*3+2]);
-                        }
-                        shaper->setValue(i, values[0], values[1], values[2]);
-                    }
-                }
-                if (shaper && curvesBefore) group->appendTransform(shaper);
-                if (matrix) {
-                    auto m = OCIO::MatrixTransform::Create();
-                    double values[] = {matrix[0],matrix[1],matrix[2],0, matrix[4],matrix[5],matrix[6],0,
-                                       matrix[8],matrix[9],matrix[10],0, 0,0,0,1};
-                    m->setMatrix(values); group->appendTransform(m);
-                }
-                if (shaper && !curvesBefore) group->appendTransform(shaper);
-                cpu = bundle().config->getProcessor(group)->getDefaultCPUProcessor();
+                cpu = built;
                 processors.insert(key, new OCIO::ConstCPUProcessorRcPtr(cpu), nonlinear ? 768 : 1);
             }
         }
@@ -405,12 +423,12 @@ extern "C" int oma_colour_interchange(float *rgba, int w, int h, const double ma
         for (int i = 0; i < 9; ++i) if (!std::isfinite(matrix[i]))
             throw std::runtime_error("Invalid native colour matrix.");
         static QMutex mutex;
-        static QHash<QByteArray, OCIO::ConstCPUProcessorRcPtr> cache;
+        static QCache<QByteArray, OCIO::ConstCPUProcessorRcPtr> cache(64);
         const QByteArray key(reinterpret_cast<const char *>(matrix), 9 * sizeof(double));
         OCIO::ConstCPUProcessorRcPtr cpu;
         {
             QMutexLocker lock(&mutex);
-            cpu = cache.value(key);
+            if (const auto *cached = cache.object(key)) cpu = *cached;
             if (!cpu) {
                 int size = 0; const void *bytes = oma_colour_interchange_profile(&size);
                 const Profile target(QByteArray(static_cast<const char *>(bytes), size));
@@ -424,7 +442,7 @@ extern "C" int oma_colour_interchange(float *rgba, int w, int h, const double ma
                 auto group = OCIO::GroupTransform::Create();
                 group->appendTransform(input); group->appendTransform(output);
                 cpu = bundle().config->getProcessor(group)->getDefaultCPUProcessor();
-                cache.insert(key, cpu);
+                cache.insert(key, new OCIO::ConstCPUProcessorRcPtr(cpu), 1);
             }
         }
         apply(rgba, w, h, qsizetype(w) * 4 * sizeof(float), cpu);

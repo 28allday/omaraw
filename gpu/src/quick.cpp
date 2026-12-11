@@ -21,7 +21,7 @@ namespace oma::gpu {
 namespace {
 std::atomic_bool recoveryRequested{false};
 std::atomic_int recoveryExitCode{0};
-QtMessageHandler previousMessageHandler = nullptr;
+std::atomic<QtMessageHandler> previousMessageHandler{nullptr};
 
 void requestRecovery(const QString &reason) {
     auto *app = QCoreApplication::instance();
@@ -47,7 +47,8 @@ void rendererMessage(QtMsgType type, const QMessageLogContext &context, const QS
         && (message == QStringLiteral("Failed to build or resize swapchain")
             || message == QStringLiteral("Failed to create new swapchain")))
         requestRecovery(message);
-    if (previousMessageHandler) previousMessageHandler(type, context, message);
+    const auto prev = previousMessageHandler.load(std::memory_order_acquire);
+    if (prev) prev(type, context, message);
     else {
         const QByteArray formatted = qFormatLogMessage(type, context, message).toLocal8Bit();
         std::fprintf(stderr, "%s\n", formatted.constData());
@@ -58,10 +59,11 @@ class WindowRecoveryFilter final : public QObject {
 public:
     explicit WindowRecoveryFilter(QObject *parent) : QObject(parent) {
         recoveryRequested.store(false); recoveryExitCode.store(0);
-        previousMessageHandler = qInstallMessageHandler(rendererMessage);
+        previousMessageHandler.store(qInstallMessageHandler(rendererMessage), std::memory_order_release);
     }
     ~WindowRecoveryFilter() override {
-        const auto active = qInstallMessageHandler(previousMessageHandler);
+        const auto prev = previousMessageHandler.load(std::memory_order_acquire);
+        const auto active = qInstallMessageHandler(prev);
         // A consumer can install its own handler after selecting the backend.
         if (active != rendererMessage) qInstallMessageHandler(active);
     }
@@ -146,6 +148,9 @@ int restartQuickSoftware(int argc, char **argv) {
     qputenv("OMA_GPU_RECOVERED", "1");
     qunsetenv("QSG_RHI_BACKEND");
 #ifdef Q_OS_UNIX
+#ifdef Q_OS_LINUX
+    execv("/proc/self/exe", argv);
+#endif
     execvp(argv[0], argv);
     qWarning("Could not restart the interface with software rendering");
     return 1;

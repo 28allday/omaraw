@@ -53,6 +53,9 @@ public:
 
     // Starts the worker and libgphoto2; safe without a camera.
     void start();
+    // Called when a CLI timeout gives up on a hung transport call so teardown
+    // does not deadlock waiting on the stuck worker thread.
+    void markTimedOut() { m_timedOut = true; }
 
     bool available() const { return m_available; }
     QString version() const { return m_version; }
@@ -141,6 +144,7 @@ private:
     QString m_sessionFolder, m_sessionName, m_template = QStringLiteral("{session}_{seq:4}"), m_lastCapture;
     int m_shotCount = 0;
     bool m_deleteFromCamera = false, m_listenToBody = true;
+    bool m_timedOut = false;
 };
 
 class LiveViewProvider : public QQuickImageProvider {

@@ -288,3 +288,41 @@ QString Thumbnailer::store(const QString &cacheDir, const QString &path, qint64 
     if (saveThumbnail(file, out)) return file;
     return QString();
 }
+
+void Thumbnailer::moveEntry(const QString &cacheDir, const QString &fromPath, const QString &toPath, qint64 mtime, int edge, int variant) {
+    QMutexLocker lock(&publicationMutex);
+    const QString oldKey = existingPath(cacheDir, fromPath, mtime, edge, variant);
+    const QString newKey = filePath(cacheDir, toPath, mtime, edge, variant);
+    if (oldKey.isEmpty() || oldKey == newKey || !QFile::exists(oldKey)) return;
+    QDir().mkpath(QFileInfo(newKey).absolutePath());
+    QFile::remove(newKey);
+    QFile::rename(oldKey, newKey);
+}
+
+void Thumbnailer::copyEntry(const QString &cacheDir, const QString &path, qint64 mtime, int edge, int fromVariant, int toVariant) {
+    QMutexLocker lock(&publicationMutex);
+    const QString from = existingPath(cacheDir, path, mtime, edge, fromVariant);
+    const QString to = filePath(cacheDir, path, mtime, edge, toVariant);
+    if (from.isEmpty() || from == to || !QFile::exists(from)) return;
+    QDir().mkpath(QFileInfo(to).absolutePath());
+    QFile::remove(to);
+    QFile::copy(from, to);
+}
+
+void Thumbnailer::swapEntries(const QString &cacheDir, const QString &path, qint64 mtime, int edge, int variantA, int variantB) {
+    if (variantA == variantB) return;
+    QMutexLocker lock(&publicationMutex);
+    const QString a = existingPath(cacheDir, path, mtime, edge, variantA);
+    const QString b = existingPath(cacheDir, path, mtime, edge, variantB);
+    const QString aDst = filePath(cacheDir, path, mtime, edge, variantA);
+    const QString bDst = filePath(cacheDir, path, mtime, edge, variantB);
+    const bool hasA = QFile::exists(a), hasB = QFile::exists(b);
+    if (!hasA && !hasB) return;
+    QDir().mkpath(QFileInfo(aDst).absolutePath());
+    QDir().mkpath(QFileInfo(bDst).absolutePath());
+    const QString tmp = aDst + QStringLiteral(".swap");
+    QFile::remove(tmp);
+    if (hasA) QFile::rename(a, tmp);
+    if (hasB) { QFile::remove(aDst); QFile::rename(b, aDst); } else QFile::remove(aDst);
+    if (hasA) { QFile::remove(bDst); QFile::rename(tmp, bDst); } else QFile::remove(bDst);
+}

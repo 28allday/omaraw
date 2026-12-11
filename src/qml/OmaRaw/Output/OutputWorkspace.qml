@@ -543,12 +543,18 @@ Item {
                             ToolButton { iconName: "folder-open"; text: qsTr("Choose folder…"); showLabel: true; tip: qsTr("Where the files are written."); onClicked: folderDialog.openFor(root.folder) }
                         }
                         SearchField {
+                            id: namePatternField
                             x: Theme.s3; width: parent.width - Theme.s3 * 2
                             placeholder: qsTr("Filename pattern, e.g. {date}-{name}{suffix}")
                             tip: qsTr("How files are named: {name} the original name, {date} the capture date, {seq} a counter, {suffix} the suffix below; the line under it shows the first result.")
                             live: false
                             text: root.namePattern
                             onAccepted: t => root.namePattern = t
+                            onCleared: root.namePattern = ""
+                            Connections {
+                                target: root
+                                function onNamePatternChanged() { if (namePatternField.text !== root.namePattern) namePatternField.text = root.namePattern }
+                            }
                         }
                         InspectorRow { label: qsTr("Filename"); value: root.namePreview + "." + root.formatInfo.ext; mono: true; hideEmpty: false }
                         Text {
@@ -610,6 +616,7 @@ Item {
                                 font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
                             }
                             SearchField {
+                                id: watermarkTextField
                                 anchors.left: parent.left; anchors.leftMargin: Theme.s3 + 104
                                 anchors.right: parent.right; anchors.rightMargin: Theme.s3
                                 anchors.verticalCenter: parent.verticalCenter
@@ -618,6 +625,10 @@ Item {
                                 text: root.watermarkText
                                 onTextChanged: root.watermarkText = text
                                 onCleared: root.watermarkText = ""
+                                Connections {
+                                    target: root
+                                    function onWatermarkTextChanged() { if (watermarkTextField.text !== root.watermarkText) watermarkTextField.text = root.watermarkText }
+                                }
                             }
                         }
                         Item {
@@ -685,10 +696,10 @@ Item {
                         Column {
                             x: Theme.s3; width: parent.width - Theme.s3 * 2
                             spacing: Theme.s1
-                            Toggle { label: qsTr("Camera EXIF"); tip: qsTr("Camera, lens and exposure details travel with the file."); checked: root.metaExif; onClicked: root.metaExif = !root.metaExif }
-                            Toggle { label: qsTr("Location (GPS)"); tip: qsTr("Where the photo was taken travels with the file; off keeps that private."); checked: root.metaLocation; onClicked: root.metaLocation = !root.metaLocation }
-                            Toggle { label: qsTr("Keywords"); tip: qsTr("The catalog's keywords are written into the file."); checked: root.metaKeywords; onClicked: root.metaKeywords = !root.metaKeywords }
-                            Toggle { label: qsTr("Develop history (XMP)"); tip: qsTr("The full edit recipe goes into the file's XMP, so OmaRAW can read it back."); checked: root.metaHistory; onClicked: root.metaHistory = !root.metaHistory }
+                            Toggle { label: qsTr("Camera EXIF"); tip: qsTr("Camera, lens and exposure details travel with the file."); checkable: false; checked: root.metaExif; onClicked: root.metaExif = !root.metaExif }
+                            Toggle { label: qsTr("Location (GPS)"); tip: qsTr("Where the photo was taken travels with the file; off keeps that private."); checkable: false; checked: root.metaLocation; onClicked: root.metaLocation = !root.metaLocation }
+                            Toggle { label: qsTr("Keywords"); tip: qsTr("The catalog's keywords are written into the file."); checkable: false; checked: root.metaKeywords; onClicked: root.metaKeywords = !root.metaKeywords }
+                            Toggle { label: qsTr("Develop history (XMP)"); tip: qsTr("The full edit recipe goes into the file's XMP, so OmaRAW can read it back."); checkable: false; checked: root.metaHistory; onClicked: root.metaHistory = !root.metaHistory }
                         }
                         Text {
                             x: Theme.s3; width: parent.width - Theme.s3 * 2; wrapMode: Text.WordWrap
@@ -806,7 +817,7 @@ Item {
                         Column {
                             x: Theme.s3; width: parent.width - Theme.s3 * 2
                             spacing: Theme.s1
-                            Toggle { label: qsTr("Captions (file names)"); tip: qsTr("Prints each file's name under its thumbnail."); checked: root.sheetCaptions; onClicked: root.sheetCaptions = !root.sheetCaptions }
+                            Toggle { label: qsTr("Captions (file names)"); tip: qsTr("Prints each file's name under its thumbnail."); checkable: false; checked: root.sheetCaptions; onClicked: root.sheetCaptions = !root.sheetCaptions }
                         }
                         Item {
                             width: parent.width; height: Theme.hRow + Theme.s1
@@ -817,6 +828,7 @@ Item {
                                 font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
                             }
                             SearchField {
+                                id: sheetTitleField
                                 anchors.left: parent.left; anchors.leftMargin: Theme.s3 + 104
                                 anchors.right: parent.right; anchors.rightMargin: Theme.s3
                                 anchors.verticalCenter: parent.verticalCenter
@@ -825,6 +837,10 @@ Item {
                                 text: root.sheetTitle
                                 onTextChanged: root.sheetTitle = text
                                 onCleared: root.sheetTitle = ""
+                                Connections {
+                                    target: root
+                                    function onSheetTitleChanged() { if (sheetTitleField.text !== root.sheetTitle) sheetTitleField.text = root.sheetTitle }
+                                }
                             }
                         }
                         Row {

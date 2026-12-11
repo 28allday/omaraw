@@ -173,11 +173,13 @@ static inline void oma_creative_hsv_pixel(const oma_hsv_table *t,const float in[
     const float weight=(x ? f[0] : 1-f[0])*(y ? f[1] : 1-f[1])*(z ? f[2] : 1-f[2]);
     for(int c=0;c<3;++c) mod[c]+=weight*t->data[index+c];
   }
-  h=fmodf(h+amount*mod[0]/60,6); if(h<0) h+=6; s=oma_profile_clamp(s*(1+amount*(mod[1]-1)),0,1);
+  h=fmodf(h+amount*mod[0]/60,6); if(h<0) h+=6; if(!(h>=0 && h<6)) h=0;
+  s=oma_profile_clamp(s*(1+amount*(mod[1]-1)),0,1);
   const float scale=fmaxf(0,1+amount*(mod[2]-1));
   const float value=t->encoding && ve>0 ? v*oma_profile_decode(ve*scale,t->encoding)/fminf(v,1) : v*scale;
   const float chroma=value*s,secondary=chroma*(1-fabsf(fmodf(h,2)-1)),base=value-chroma;
   const float components[6][3]={{chroma,secondary,0},{secondary,chroma,0},{0,chroma,secondary},
                                 {0,secondary,chroma},{secondary,0,chroma},{chroma,0,secondary}};
-  for(int c=0;c<3;++c) out[c]=components[(int)h][c]+base+(in[c]-rgb[c]);
+  int sector=(int)h; if(sector<0 || sector>5) sector=0;
+  for(int c=0;c<3;++c) out[c]=components[sector][c]+base+(in[c]-rgb[c]);
 }

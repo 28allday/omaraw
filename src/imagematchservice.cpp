@@ -185,6 +185,7 @@ void ImageMatchService::undoBatch() {
 void ImageMatchService::response(int ticket,const QString &action,const QVariantMap &result,const QString &error) {
     if(ticket!=m_ticket)return;
     if(action=="clearReference") {
+        if(m_cancelled) { complete(); return; }
         if(m_action=="referenceFile") {m_busy=false;emit changed();}
         return;
     }
@@ -203,7 +204,20 @@ void ImageMatchService::response(int ticket,const QString &action,const QVariant
         && (m_targetItem.value("path").toString()!=m_engine->imagePath() || m_targetItem.value("variant").toInt()!=m_engine->imageVariant())) {
         m_ticket=++*m_generation;invalidate();m_busy=false;m_status=tr("The selected photo changed. Preview its match again.");emit changed();return;
     }
-    if(!error.isEmpty()){fail(error);return;}
+    if(!error.isEmpty()){
+        if(action=="detail" || action=="referenceDetail") {
+            m_ticket=++*m_generation;
+            m_detailPending=0;
+            m_detail=false;
+            m_busy=false;
+            emit operationFailed(error);
+            m_status=error;
+            emit changed();
+            return;
+        }
+        fail(error);
+        return;
+    }
     if(action=="reference") {
         m_reference=sourceData(result);m_referenceItem=m_targetItem;m_referenceName=QFileInfo(m_targetItem.value("path").toString()).fileName()+tr(" · edited");m_referencePath.clear();m_referenceFiles.reset();
         {QMutexLocker lock(&m_mutex);m_referenceView=m_reference.overview;m_referenceDetail={};}

@@ -54,7 +54,7 @@ C.ApplicationWindow {
     // and lights out, which leaves the picture alone on black until Escape.
     property string viewerBackground: "dark"
     property bool lightsOut: false
-    onWorkspaceChanged: if (workspace !== "Develop") lightsOut = false
+    onWorkspaceChanged: if (workspace !== "Develop") { lightsOut = false; cancelHoldKey() }
     Settings {
         category: "shell"
         property alias viewerBackground: win.viewerBackground
@@ -100,7 +100,7 @@ C.ApplicationWindow {
     function newCatalog() { newCatalogDialog.open() }
     // Reopens this window on another catalog, asking first if work is running.
     function switchCatalog(path) {
-        if (backend.importing || engine.exporting || engine.offlineBusy) {
+        if (backend.importing || engine.exporting || engine.offlineBusy || engine.ai.busy || engine.denoise.busy) {
             switchBusyDialog.pending = path
             switchBusyDialog.open()
             return
@@ -334,12 +334,14 @@ C.ApplicationWindow {
     function quickSnapshot() {
         if (win.workspace === "Develop" && engine.imageId >= 0) backend.saveSnapshot(backend.currentId, "")
     }
-    property var currentInfo: backend.currentId > 0 ? backend.info(backend.currentId) : ({})
+    property int currentInfoRev: 0
+    readonly property var currentInfo: (currentInfoRev, backend.currentId > 0 ? backend.info(backend.currentId) : ({}))
     readonly property bool currentIsVariant: (currentInfo.variant || 0) > 0
     Connections {
         target: backend
-        function onSelectionChanged() { win.currentInfo = backend.currentId > 0 ? backend.info(backend.currentId) : {} }
-        function onVariantsChanged() { win.currentInfo = backend.currentId > 0 ? backend.info(backend.currentId) : {} }
+        function onSelectionChanged() { win.currentInfoRev += 1 }
+        function onVariantsChanged() { win.currentInfoRev += 1 }
+        function onCatalogChanged() { win.currentInfoRev += 1 }
         function onDevelopRequested() { win.workspace = "Develop" }
     }
     property alias cardMenu: cardMenu
@@ -824,10 +826,20 @@ C.ApplicationWindow {
     // event filter so the release is seen too.
     property string heldKey: ""
     property bool holdEngaged: false
+    function cancelHoldKey() {
+        if (win.heldKey === "") return
+        const name = win.heldKey
+        const engaged = win.holdEngaged
+        holdTimer.stop()
+        win.heldKey = ""
+        win.holdEngaged = false
+        if (engaged) win.peek(name, false)
+    }
+    onTypingChanged: if (typing) cancelHoldKey()
     Timer {
         id: holdTimer
         interval: 300
-        onTriggered: if (win.heldKey !== "") { win.holdEngaged = true; win.peek(win.heldKey, true) }
+        onTriggered: if (win.heldKey !== "" && !win.typing && win.workspace === "Develop" && !shortcutsDialog.visible) { win.holdEngaged = true; win.peek(win.heldKey, true) }
     }
     function peek(name, on) {
         if (name === "backslash") developWs.setOriginal(on)
@@ -844,15 +856,21 @@ C.ApplicationWindow {
     Connections {
         target: backend
         function onHoldKey(name, down) {
+            if (!down) {
+                if (win.heldKey !== name) return
+                holdTimer.stop()
+                const engaged = win.holdEngaged
+                win.heldKey = ""; win.holdEngaged = false
+                if (engaged) win.peek(name, false)
+                else if (!win.typing && win.workspace === "Develop" && !shortcutsDialog.visible) win.toggleHoldKey(name)
+                return
+            }
             if (win.typing || win.workspace !== "Develop" || shortcutsDialog.visible) return
-            if (down) { if (win.heldKey !== "") return; win.heldKey = name; win.holdEngaged = false; holdTimer.restart(); return }
-            if (win.heldKey !== name) return
-            holdTimer.stop()
-            if (win.holdEngaged) win.peek(name, false); else win.toggleHoldKey(name)
-            win.heldKey = ""; win.holdEngaged = false
+            if (win.heldKey !== "") return
+            win.heldKey = name; win.holdEngaged = false; holdTimer.restart()
         }
     }
-    ShortcutsDialog { id: shortcutsDialog; shell: win }
+    ShortcutsDialog { id: shortcutsDialog; shell: win; onVisibleChanged: if (visible) win.cancelHoldKey() }
     PresetImportDialog { id: presetImportReportDialog }
     HelpDialog { id: helpDialog; shell: win }
     function editShortcuts() { shortcutsDialog.open() }

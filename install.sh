@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download a beta/release package, verify its checksum, then use pacman.
 set -euo pipefail
-version=0.1.0-beta.11
+version=0.1.0-beta.12
 download_dir=
 usage() {
   printf '%s\n' 'Usage: bash install.sh [--version VERSION] [--download-only DIRECTORY]' \
@@ -59,17 +59,20 @@ series() { sed -E 's/^[0-9]+://; s/-[^-]*$//; s/^([0-9]+(\.[0-9]+)?).*/\1/' <<< 
 choose_by_libraries() {
   local -A have=() installed=() repository=() missing=()
   local -a order=()
-  local name library owner version best='' fewest=''
+  local name library owner version best='' fewest='' ld_abi
   command -v pacman >/dev/null || return 1
-  while read -r library _; do have[$library]=1; done < <(ldconfig -p 2>/dev/null | awk 'NR > 1 {print $1}')
+  if [[ $architecture == x86_64 ]]; then ld_abi='x86-64'; else ld_abi='AArch64'; fi
+  while read -r library _; do have[$library]=1; done < <(ldconfig -p 2>/dev/null | awk -v abi="$ld_abi" 'NR > 1 && $0 ~ ("\\([^)]*" abi "[,)]") {print $1}')
   while read -r name library owner version; do
-    [[ -n $version && $name != \#* && $name =~ -$architecture(-[A-Za-z0-9.]+)?\.pkg\.tar\.zst$ ]] || continue
+    [[ -n $version && $name != \#* && $name != *..* && $name != */* &&
+       $name =~ ^[A-Za-z0-9._+-]+-$architecture(-[A-Za-z0-9.]+)?\.pkg\.tar\.zst$ &&
+       $owner =~ ^[A-Za-z0-9@._+-]+$ ]] || continue
     listed "$name" || continue
     [[ -v missing[$name] ]] || { missing[$name]=0; order+=("$name"); }
     [[ -v have[$library] ]] && continue
     if [[ ! -v installed[$owner] ]]; then
-      installed[$owner]=$(pacman -Q "$owner" 2>/dev/null | awk '{print $2}') || true
-      repository[$owner]=$(pacman -Si "$owner" 2>/dev/null | sed -n '1,/^Version/s/^Version *: *//p') || true
+      installed[$owner]=$(pacman -Q -- "$owner" 2>/dev/null | awk '{print $2}') || true
+      repository[$owner]=$(pacman -Si -- "$owner" 2>/dev/null | sed -n '1,/^Version/s/^Version *: *//p') || true
     fi
     if [[ -n ${installed[$owner]} || -z ${repository[$owner]} ||
           $(series "${repository[$owner]}") != "$(series "$version")" ]]; then

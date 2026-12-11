@@ -2,6 +2,7 @@
 
 #include <QColorSpace>
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
@@ -10,11 +11,13 @@
 #include <QPageSize>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QSaveFile>
 #include <QUrl>
 #include "proof.h"
 #include <memory>
 #include <QPagedPaintDevice>
 #include <algorithm>
+#include <cmath>
 
 namespace Sheets {
 
@@ -22,7 +25,8 @@ Options Options::fromMap(const QVariantMap &m) {
     Options o;
     o.paper = m.value(QStringLiteral("paper"), o.paper).toString();
     o.orientation = m.value(QStringLiteral("orientation"), o.orientation).toString();
-    o.marginMm = m.value(QStringLiteral("margin"), o.marginMm).toDouble();
+    const double margin = m.value(QStringLiteral("margin"), o.marginMm).toDouble();
+    o.marginMm = std::isfinite(margin) ? std::clamp(margin, 0.0, 50.0) : o.marginMm;
     o.columns = std::clamp(m.value(QStringLiteral("columns"), o.columns).toInt(), 1, 12);
     o.rows = std::clamp(m.value(QStringLiteral("rows"), o.rows).toInt(), 1, 12);
     o.captions = m.value(QStringLiteral("captions"), o.captions).toBool();
@@ -69,29 +73,46 @@ int longEdgePixels(const Options &o) {
 namespace {
 // Shared PDF page painter for contact sheets and full-resolution layouts.
 struct Writer {
+    QSaveFile file;
     std::unique_ptr<QPdfWriter> pdfOwned;
     QPagedPaintDevice *dev = nullptr;
     QPainter painter;
     int pages = 0;
-    Writer(const QString &path, const Options &o, QPageLayout::Orientation orient) : pdfOwned(new QPdfWriter(path)), dev(pdfOwned.get()) {
-        pdfOwned->setResolution(o.dpi);
-        pdfOwned->setCreator(QStringLiteral("OmaRAW"));
-        pdfOwned->setTitle(o.title.isEmpty() ? QStringLiteral("OmaRAW") : o.title);
-        setup(o, orient);
+    bool openOk = false;
+    Writer(const QString &path, const Options &o, QPageLayout::Orientation orient) : file(path) {
+        openOk = file.open(QIODevice::WriteOnly);
+        if (openOk) {
+            pdfOwned = std::make_unique<QPdfWriter>(&file);
+            dev = pdfOwned.get();
+            pdfOwned->setResolution(o.dpi);
+            pdfOwned->setCreator(QStringLiteral("OmaRAW"));
+            pdfOwned->setTitle(o.title.isEmpty() ? QStringLiteral("OmaRAW") : o.title);
+            setup(o, orient);
+        }
     }
     void setup(const Options &o, QPageLayout::Orientation orient) {
         dev->setPageSize(pageSizeFor(o.paper));
         dev->setPageOrientation(orient);
         dev->setPageMargins(QMarginsF(o.marginMm, o.marginMm, o.marginMm, o.marginMm), QPageLayout::Millimeter);
     }
-    bool begin() { const bool ok = painter.begin(dev); if (ok) { pages = 1; painter.setRenderHint(QPainter::SmoothPixmapTransform); } return ok; }
+    bool begin() {
+        if (!openOk || !dev) return false;
+        const bool ok = painter.begin(dev);
+        if (ok) { pages = 1; painter.setRenderHint(QPainter::SmoothPixmapTransform); }
+        return ok;
+    }
     void newPage(QPageLayout::Orientation orient) { dev->setPageOrientation(orient); dev->newPage(); ++pages; }
     int resolution() const { return dev->logicalDpiX(); }
     // In the painter's own coordinates: the PDF writer already puts
     // the origin at the top-left of the area inside the margins, so the
     // page's paint rectangle (in page coordinates) would add them twice.
     QRectF paintRect() const { return QRectF(QPointF(0, 0), QSizeF(dev->pageLayout().paintRectPixels(resolution()).size())); }
-    void end() { painter.end(); }
+    bool end() {
+        const bool painted = painter.end();
+        pdfOwned.reset();
+        dev = nullptr;
+        return painted && file.commit();
+    }
     QPaintDevice *fontDevice() const { return dev; }
 };
 
@@ -158,7 +179,7 @@ QString contactSheet(const QList<QImage> &images, const QStringList &captions, c
             w.painter.drawText(QRectF(cell.left(), imgBox.bottom() + 2 * pt, cell.width(), capH), Qt::AlignHCenter | Qt::AlignTop, text);
         }
     }
-    w.end();
+    if (!w.end()) return QStringLiteral("cannot finish writing %1").arg(pdfPath);
     if (pagesOut) *pagesOut = w.pages;
     return QString();
 }
@@ -201,7 +222,7 @@ QString printSheet(const QStringList &files, const QStringList &captions, const 
     Writer w(pdfPath, o, orientFor(o, images.first().size(), false));
     if (!w.begin()) return QStringLiteral("cannot write %1").arg(pdfPath);
     paintPrintPages(w, images, captions, o);
-    w.end();
+    if (!w.end()) return QStringLiteral("cannot finish writing %1").arg(pdfPath);
     if (pagesOut) *pagesOut = w.pages;
     return QString();
 }

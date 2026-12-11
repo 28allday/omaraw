@@ -13,17 +13,46 @@ private="$root/usr/lib/omaraw"
 [[ -f $app ]] || exit 0
 command -v ldd >/dev/null || exit 2
 
-files=("$app")
-while IFS= read -r -d '' file; do files+=("$file"); done \
+engine_files=("$app")
+while IFS= read -r -d '' file; do engine_files+=("$file"); done \
   < <(find "$private/engine" -type f -name '*.so*' -print0 2>/dev/null)
 
+ai_files=()
+if [[ -d $private/ai-runtime ]]; then
+  while IFS= read -r -d '' file; do ai_files+=("$file"); done \
+    < <(find "$private/ai-runtime/bin" -maxdepth 1 -type f -name 'python*' -print0 2>/dev/null)
+  while IFS= read -r -d '' file; do ai_files+=("$file"); done \
+    < <(find "$private/ai-runtime/lib" -maxdepth 1 -type f -name 'libpython*.so*' -print0 2>/dev/null)
+  while IFS= read -r -d '' file; do ai_files+=("$file"); done \
+    < <(find "$private/ai-runtime/lib" -path '*/lib-dynload/*.so' -type f -print0 2>/dev/null)
+fi
+
 declare -A missing=()
-while read -r library _ found _; do
-  [[ $found == not ]] || continue
-  # Our own libraries always travel with the package; only system ones matter.
-  [[ -n $(find "$private" -name "$library" -print -quit 2>/dev/null) ]] && continue
-  missing[$library]=1
-done < <(ldd "${files[@]}" 2>/dev/null | grep -F '=> not found')
+check_group() {
+  local scope="$1"; shift
+  (($#)) || return 0
+  if [[ -n $root ]]; then
+    command -v readelf >/dev/null || exit 2
+    local library
+    while IFS= read -r library; do
+      [[ -n $library ]] || continue
+      [[ -n $(find "$scope" -name "$library" -print -quit 2>/dev/null) ]] && continue
+      [[ -e "$root/usr/lib/$library" || -e "$root/usr/lib64/$library" ]] && continue
+      [[ -n $(find "$root/usr/lib" -maxdepth 2 -name "$library" -print -quit 2>/dev/null) ]] && continue
+      missing[$library]=1
+    done < <(readelf -dW "$@" 2>/dev/null | sed -n 's/.*(NEEDED) *Shared library: \[\([^]]*\)\].*/\1/p' | sort -u)
+  else
+    while read -r library _ found _; do
+      [[ $found == not ]] || continue
+      # Only private libraries inside this group's own runtime tree count.
+      [[ -n $(find "$scope" -name "$library" -print -quit 2>/dev/null) ]] && continue
+      missing[$library]=1
+    done < <(ldd "$@" 2>/dev/null | grep -F '=> not found')
+  fi
+}
+
+check_group "$private/engine" "${engine_files[@]}"
+check_group "$private/ai-runtime" "${ai_files[@]}"
 
 ((${#missing[@]})) || exit 0
 ((quiet)) && exit 1

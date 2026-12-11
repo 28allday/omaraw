@@ -31,21 +31,21 @@ int oma_engine_repair_source(int imgid,const char *path,const char *mask_path,
                                           DT_DEV_TRANSFORM_DIR_FORW_EXCL,points,width)) { rc=-1; break; }
         for(int x=0;x<width;x++) {
             const float px=points[x*2]*mw/cache->pipe.processed_width,py=points[x*2+1]*mh/cache->pipe.processed_height;
-            row[x]=isfinite(px)&&isfinite(py)&&px>=0&&py>=0&&px<mw&&py<mh ? mask[(int)py*stride+(int)px] : 0;
+            row[x]=isfinite(px)&&isfinite(py)&&px>=0&&py>=0&&px<mw&&py<mh ? mask[(size_t)(int)py*(size_t)stride+(size_t)(int)px] : 0;
         }
         if(fwrite(row,1,width,f)!=(size_t)width) rc=-1;
     }
     free(points);free(row);if(fclose(f))rc=-1;
     int (*capture)(dt_dev_pixelpipe_iop_t*,const char*)=repair_symbol(piece,"omaraw_repair_capture");
     const char *(*error)(dt_dev_pixelpipe_iop_t*)=repair_symbol(piece,"omaraw_repair_error");
-    if(!capture || !error || !capture(piece,path)) {set_error("AI repair capture is unavailable",NULL);rc=-1;}
-    // A bypassed repair must not reappear when making a new one.
+    // A bypassed repair must not reappear when making a new one, and a prior
+    // missing/damaged bypassed repair must not poison a new capture.
     if(!piece->enabled) {
         char *key=piece->module->so->get_p(piece->module->params,"file");
         if(key) key[0]=0;
         piece->module->commit_params(piece->module,piece->module->params,&cache->pipe,piece);
-        if(capture) capture(piece,path);
     }
+    if(!capture || !error || !capture(piece,path)) {set_error("AI repair capture is unavailable",NULL);rc=-1;}
     piece->enabled=TRUE;
     for(GList *l=cache->pipe.nodes;l;l=l->next) {
         dt_dev_pixelpipe_iop_t *p=l->data;
@@ -73,7 +73,12 @@ static int repair_context_valid(oma_preview_cache *cache) {
     return 0;
 }
 
-int oma_engine_repair_check(int imgid) { return repair_context_valid(prepare_geometry_preview(imgid,0)); }
+int oma_engine_repair_check(int imgid) {
+    if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
+    oma_preview_cache *cache = prepare_geometry_preview(imgid, 0);
+    if (!cache) return -1;
+    return repair_context_valid(cache);
+}
 
 static void repair_resources_key(GChecksum *sum,const char *key) {
     char next[65];g_strlcpy(next,key,sizeof next);

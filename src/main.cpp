@@ -227,6 +227,7 @@ static int runApplication(int argc, char *argv[]) {
         }
     }
     backend.setEngine(&dtEngine);
+    auto detachEngine = qScopeGuard([&backend] { backend.setEngine(nullptr); });
 
     // The work itself, with no interface and no camera behind it: the same
     // Backend and EngineService, driven by Headless and reporting in JSON.

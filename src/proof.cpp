@@ -6,6 +6,8 @@
 #include <QFile>
 #include <QUrl>
 #include <lcms2.h>
+#include <deque>
+#include <memory>
 #include <vector>
 
 namespace Proof {
@@ -29,46 +31,85 @@ QByteArray readRgbProfile(const QString &pathOrUrl, QString *error) {
 QImage apply(const QImage &image, const QString &iccPath, int intent, bool gamutWarning, QString *error) {
     if (error) error->clear();
     if (image.isNull() || iccPath.isEmpty()) return image;
-    QString problem;
-    const QByteArray paper = readRgbProfile(iccPath, &problem);
-    if (paper.isEmpty()) { if (error) *error = QStringLiteral("cannot open profile %1: %2").arg(QFileInfo(iccPath).fileName(), problem); return image; }
-    const QByteArray linearIcc = QColorSpace(QColorSpace::SRgbLinear).iccProfile();
-    cmsContext context = cmsCreateContext(nullptr, nullptr);
-    const cmsUInt16Number alarm[cmsMAXCHANNELS] = {0xFFFF, 0x0000, 0xFFFF};
-    cmsSetAlarmCodesTHR(context, alarm);
-    cmsHPROFILE printer = cmsOpenProfileFromMemTHR(context, paper.constData(), paper.size());
-    cmsHPROFILE linear = cmsOpenProfileFromMemTHR(context, linearIcc.constData(), linearIcc.size());
-    // Black point compensation, as printing uses by default (Print sheet
-    // "black point"): without it the proof crushes shadows to the paper's
-    // black that the print itself keeps.
-    const cmsUInt32Number flags = cmsFLAGS_SOFTPROOFING | cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOOPTIMIZE
-        | cmsFLAGS_BLACKPOINTCOMPENSATION | (gamutWarning ? cmsFLAGS_GAMUTCHECK : 0);
-    cmsHTRANSFORM t = printer && linear ? cmsCreateProofingTransformTHR(context, linear, TYPE_RGBA_FLT,
-        linear, TYPE_RGBA_FLT, printer, qBound(0, intent, 3), INTENT_RELATIVE_COLORIMETRIC, flags) : nullptr;
-    QImage out = image;
-    if (t) {
-        out = ColourPipeline::linear(image);
-        for (int y = 0; y < out.height(); ++y) {
-            cmsDoTransform(t, out.constScanLine(y), out.scanLine(y), out.width());
-            // Older Little CMS uses negative RGB for float alarms; newer
-            // versions use the context's explicit alarm colour above.
-            // Keep genuine extended-range RGB; only its all-negative sentinel
-            // becomes the existing opaque magenta proof warning.
-            if (gamutWarning) {
-                auto *row = reinterpret_cast<float *>(out.scanLine(y));
-                for (int x = 0; x < out.width(); ++x) if (row[4*x] == -1.f && row[4*x+1] == -1.f && row[4*x+2] == -1.f) {
-                    row[4*x] = 1.f; row[4*x+1] = 0.f; row[4*x+2] = 1.f;
-                }
+    const QFileInfo fi(iccPath.startsWith(QLatin1String("file:")) ? QUrl(iccPath).toLocalFile() : iccPath);
+    const int clampedIntent = qBound(0, intent, 3);
+    struct CachedProof {
+        QString path;
+        qint64 mtime = 0, size = 0;
+        int intent = 0;
+        bool gamut = false;
+        cmsContext context = nullptr;
+        cmsHTRANSFORM transform = nullptr;
+        ~CachedProof() {
+            if (transform) cmsDeleteTransform(transform);
+            if (context) cmsDeleteContext(context);
+        }
+        CachedProof() = default;
+        CachedProof(const CachedProof &) = delete;
+        CachedProof &operator=(const CachedProof &) = delete;
+    };
+    thread_local std::deque<std::unique_ptr<CachedProof>> cache;
+    const QString canonical = fi.absoluteFilePath();
+    const qint64 mtime = fi.lastModified().toMSecsSinceEpoch(), size = fi.size();
+    CachedProof *entry = nullptr;
+    if (fi.exists()) {
+        for (auto &item : cache) {
+            if (item->path == canonical && item->mtime == mtime && item->size == size
+                && item->intent == clampedIntent && item->gamut == gamutWarning) {
+                entry = item.get();
+                break;
             }
         }
-        cmsDeleteTransform(t);
-        // Compatibility for callers supplying an ordinary encoded preview.
-        // Developed float inputs stay float through proof and the OCIO view.
-        if (image.colorSpace() != QColorSpace(QColorSpace::SRgbLinear)) out = ColourPipeline::srgb8(out);
-    } else if (error) *error = QStringLiteral("profile %1 cannot be used for proofing").arg(QFileInfo(iccPath).fileName());
-    if (printer) cmsCloseProfile(printer);
-    if (linear) cmsCloseProfile(linear);
-    cmsDeleteContext(context);
+    }
+    if (!entry) {
+        QString problem;
+        const QByteArray paper = readRgbProfile(iccPath, &problem);
+        if (paper.isEmpty()) { if (error) *error = QStringLiteral("cannot open profile %1: %2").arg(fi.fileName(), problem); return image; }
+        const QByteArray linearIcc = QColorSpace(QColorSpace::SRgbLinear).iccProfile();
+        cmsContext context = cmsCreateContext(nullptr, nullptr);
+        const cmsUInt16Number alarm[cmsMAXCHANNELS] = {0xFFFF, 0x0000, 0xFFFF};
+        cmsSetAlarmCodesTHR(context, alarm);
+        cmsHPROFILE printer = cmsOpenProfileFromMemTHR(context, paper.constData(), paper.size());
+        cmsHPROFILE linear = cmsOpenProfileFromMemTHR(context, linearIcc.constData(), linearIcc.size());
+        // Black point compensation, as printing uses by default (Print sheet
+        // "black point"): without it the proof crushes shadows to the paper's
+        // black that the print itself keeps.
+        const cmsUInt32Number flags = cmsFLAGS_SOFTPROOFING | cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOOPTIMIZE
+            | cmsFLAGS_BLACKPOINTCOMPENSATION | (gamutWarning ? cmsFLAGS_GAMUTCHECK : 0);
+        cmsHTRANSFORM t = printer && linear ? cmsCreateProofingTransformTHR(context, linear, TYPE_RGBA_FLT,
+            linear, TYPE_RGBA_FLT, printer, clampedIntent, INTENT_RELATIVE_COLORIMETRIC, flags) : nullptr;
+        if (printer) cmsCloseProfile(printer);
+        if (linear) cmsCloseProfile(linear);
+        if (!t) {
+            cmsDeleteContext(context);
+            if (error) *error = QStringLiteral("profile %1 cannot be used for proofing").arg(fi.fileName());
+            return image;
+        }
+        auto created = std::make_unique<CachedProof>();
+        created->path = canonical; created->mtime = mtime; created->size = size;
+        created->intent = clampedIntent; created->gamut = gamutWarning;
+        created->context = context; created->transform = t;
+        if (cache.size() >= 8) cache.pop_front();
+        entry = created.get();
+        cache.push_back(std::move(created));
+    }
+    QImage out = ColourPipeline::linear(image);
+    for (int y = 0; y < out.height(); ++y) {
+        cmsDoTransform(entry->transform, out.constScanLine(y), out.scanLine(y), out.width());
+        // Older Little CMS uses negative RGB for float alarms; newer
+        // versions use the context's explicit alarm colour above.
+        // Keep genuine extended-range RGB; only its all-negative sentinel
+        // becomes the existing opaque magenta proof warning.
+        if (gamutWarning) {
+            auto *row = reinterpret_cast<float *>(out.scanLine(y));
+            for (int x = 0; x < out.width(); ++x) if (row[4*x] == -1.f && row[4*x+1] == -1.f && row[4*x+2] == -1.f) {
+                row[4*x] = 1.f; row[4*x+1] = 0.f; row[4*x+2] = 1.f;
+            }
+        }
+    }
+    // Compatibility for callers supplying an ordinary encoded preview.
+    // Developed float inputs stay float through proof and the OCIO view.
+    if (image.colorSpace() != QColorSpace(QColorSpace::SRgbLinear)) out = ColourPipeline::srgb8(out);
     return out;
 }
 
@@ -88,7 +129,7 @@ QImage convert(const QImage &in, const QString &iccPath, int intent, bool blackP
     cmsHPROFILE source = icc.isEmpty() ? nullptr : cmsOpenProfileFromMem(icc.constData(), cmsUInt32Number(icc.size()));
     if (!source) source = cmsCreate_sRGBProfile();
     const int intents[] = {INTENT_PERCEPTUAL, INTENT_RELATIVE_COLORIMETRIC, INTENT_SATURATION, INTENT_ABSOLUTE_COLORIMETRIC};
-    const cmsUInt32Number flags = blackPointCompensation ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0;
+    const cmsUInt32Number flags = cmsFLAGS_COPY_ALPHA | (blackPointCompensation ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0);
     const bool deep = in.depth() > 32;
     cmsHTRANSFORM t = cmsCreateTransform(source, deep ? TYPE_RGBA_16 : TYPE_BGRA_8, out, TYPE_BGRA_8, intents[qBound(0, intent, 3)], flags);
     if (!t) {
@@ -98,7 +139,11 @@ QImage convert(const QImage &in, const QString &iccPath, int intent, bool blackP
     }
     const QImage src = in.convertToFormat(deep ? QImage::Format_RGBA64 : QImage::Format_RGB32);
     QImage result(src.size(), QImage::Format_RGB32);
-    for (int y = 0; y < src.height(); ++y) cmsDoTransform(t, src.constScanLine(y), result.scanLine(y), cmsUInt32Number(src.width()));
+    for (int y = 0; y < src.height(); ++y) {
+        auto *dst = reinterpret_cast<QRgb *>(result.scanLine(y));
+        cmsDoTransform(t, src.constScanLine(y), dst, cmsUInt32Number(src.width()));
+        for (int x = 0; x < src.width(); ++x) dst[x] |= 0xFF000000u;
+    }
     cmsDeleteTransform(t);
     cmsCloseProfile(out); cmsCloseProfile(source);
     return result;

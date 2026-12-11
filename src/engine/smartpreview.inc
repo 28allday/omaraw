@@ -55,7 +55,10 @@ static int smart_loader(dt_image_t *image, dt_mipmap_buffer_t *buffer, const cha
         memcpy(&bytes, cursor, sizeof bytes); cursor += sizeof bytes;
         if (bytes < sizeof(dt_dng_gain_map_t) || bytes > 16u * 1024u * 1024u || (size_t)(end - cursor) < bytes) goto invalid;
         dt_dng_gain_map_t head; memcpy(&head, cursor, sizeof head);
-        const uint64_t count = (uint64_t)head.map_points_v * head.map_points_h * head.map_planes;
+        if (head.map_points_v > 4000000 || head.map_points_h > 4000000 || head.map_planes > 4000000) goto invalid;
+        const uint64_t grid = (uint64_t)head.map_points_v * head.map_points_h;
+        if (grid > 4000000 || head.map_planes > 4000000 / (grid ? grid : 1)) goto invalid;
+        const uint64_t count = grid * head.map_planes;
         if (count > 4000000 || sizeof head + count * sizeof(float) != bytes) goto invalid;
         maps = g_list_append(maps, g_memdup2(cursor, bytes)); cursor += bytes;
     }
@@ -68,6 +71,10 @@ static int smart_loader(dt_image_t *image, dt_mipmap_buffer_t *buffer, const cha
 #define SMART_RESTORE(field) memcpy(&image->field, &h.field, sizeof h.field);
     SMART_FIELDS(SMART_RESTORE)
 #undef SMART_RESTORE
+    image->camera_maker[sizeof image->camera_maker - 1] = '\0';
+    image->camera_model[sizeof image->camera_model - 1] = '\0';
+    image->camera_alias[sizeof image->camera_alias - 1] = '\0';
+    image->camera_makermodel[sizeof image->camera_makermodel - 1] = '\0';
     image->flags = (image->flags & ~SMART_FLAGS) | (h.source_flags & SMART_FLAGS);
     g_free(image->profile);
     image->profile_size = h.profile_bytes;
@@ -94,7 +101,11 @@ int oma_engine_smart_data(int imgid, void **out, size_t *size, int *width, int *
     dt_mipmap_buffer_t input;
     dt_mipmap_cache_get(&input, imgid, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
     const dt_image_t *image = dt_image_cache_get(imgid, 'r');
-    if (!input.buf || input.width < 1 || input.height < 1 || image->load_status != DT_IMAGEIO_OK) {
+    if (!image || !input.buf || input.width < 1 || input.height < 1 || image->load_status != DT_IMAGEIO_OK) {
+        if (!image) {
+            set_error("Cannot prepare a Smart Preview from this source", NULL);
+            goto failed;
+        }
         switch (image->load_status) {
         case DT_IMAGEIO_CACHE_FULL:
             set_error("Not enough memory to decode the original for a Smart Preview; try again after closing other photos", NULL); break;
@@ -156,7 +167,8 @@ int oma_engine_smart_data(int imgid, void **out, size_t *size, int *width, int *
     *out = blob; *size = total; *width = w; *height = h;
     dt_image_cache_read_release(image); dt_mipmap_cache_release(&input); note_source(imgid); return 0;
 failed:
-    dt_image_cache_read_release(image); dt_mipmap_cache_release(&input);
+    if (image) dt_image_cache_read_release(image);
+    dt_mipmap_cache_release(&input);
     if (!g_error[0]) set_error("Cannot prepare a Smart Preview from this source", NULL);
     return -1;
 }

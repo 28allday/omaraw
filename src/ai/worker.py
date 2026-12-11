@@ -302,14 +302,16 @@ class Inference:
         if (x1-x0)*(y1-y0) > width*height*.5:
             raise ValueError('Select a smaller distraction with surrounding image detail')
         left, top, right, bottom = context_box(box, (width, height))
-        linear = np.asarray(src[top:bottom, left:right, :3]) @ matrix.T
+        matrix32 = matrix.astype(np.float32)
+        linear = np.asarray(src[top:bottom, left:right, :3], dtype=np.float32) @ matrix32.T
         if not np.isfinite(linear).all():
             raise ValueError('Non-finite AI source pixels')
-        scale = 1 / max(.05, float(np.percentile(np.maximum(linear[::8, ::8], 0), 95)))
-        positive = np.maximum(linear * scale, 0)
-        mapped = positive / (1 + positive)
-        encoded = np.where(mapped <= .0031308, mapped*12.92, 1.055*mapped**(1/2.4)-.055)
-        photo = Image.fromarray(np.rint(np.clip(encoded, 0, 1)*255).astype(np.uint8))
+        scale = np.float32(1 / max(.05, float(np.percentile(np.maximum(linear[::8, ::8], np.float32(0)), 95))))
+        positive = np.maximum(linear * scale, np.float32(0))
+        mapped = positive / (np.float32(1) + positive)
+        encoded = np.where(mapped <= np.float32(.0031308), mapped * np.float32(12.92),
+                           np.float32(1.055) * np.power(mapped, np.float32(1 / 2.4)) - np.float32(.055))
+        photo = Image.fromarray(np.rint(np.clip(encoded, np.float32(0), np.float32(1)) * np.float32(255)).astype(np.uint8))
         del linear, positive, mapped, encoded
         photo.thumbnail((512, 512), Image.Resampling.LANCZOS)
         hole = (np.array(mask.crop((left, top, right, bottom)).resize(photo.size, Image.Resampling.BOX)) > 0).astype(np.float32)
@@ -477,6 +479,11 @@ class Inference:
 
 
 def main():
+    # Isolate fd 1 so native libraries (ONNX Runtime, Vulkan) cannot corrupt JSON-line replies.
+    protocol_fd = os.dup(1)
+    os.dup2(2, 1)
+    protocol_out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", required=True)
     parser.add_argument("--backend", choices=("cpu", "vulkan"), default="cpu")
@@ -498,7 +505,8 @@ def main():
         except Exception as error:
             result = {"ok": False, "error": str(error)}
         result.update(id=request.get("id"), seconds=round(time.monotonic() - start, 3))
-        print(json.dumps(result), flush=True)
+        protocol_out.write(json.dumps(result) + "\n")
+        protocol_out.flush()
 
 
 if __name__ == "__main__":

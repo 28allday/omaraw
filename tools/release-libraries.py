@@ -71,17 +71,36 @@ def provided(mirror, architecture):
 
 
 def needed(package):
-    """System libraries the app and engine load, as check-libraries sees them."""
+    """System libraries the app, engine and bundled AI runtime load, as check-libraries sees them."""
     listing = subprocess.run(["tar", "--zstd", "-tf", str(package)], check=True,
                              capture_output=True, text=True).stdout.splitlines()
-    private = {Path(path).name for path in listing
-               if path.startswith("usr/lib/omaraw/") and not path.endswith("/")}
-    wanted = [path for path in listing
-              if path == "usr/bin/omaraw"
-              or (path.startswith("usr/lib/omaraw/engine/") and ".so" in Path(path).name
-                  and not path.endswith("/"))]
-    if "usr/bin/omaraw" not in wanted:
+    engine_private = {Path(path).name for path in listing
+                      if path.startswith("usr/lib/omaraw/engine/") and not path.endswith("/")}
+    ai_private = {Path(path).name for path in listing
+                  if path.startswith("usr/lib/omaraw/ai-runtime/") and not path.endswith("/")}
+
+    def is_ai_binary(path):
+        if path.endswith("/") or not path.startswith("usr/lib/omaraw/ai-runtime/"):
+            return False
+        rel = path[len("usr/lib/omaraw/ai-runtime/"):]
+        parts = rel.split("/")
+        if len(parts) == 2 and parts[0] == "bin" and parts[1].startswith("python"):
+            return True
+        if len(parts) == 2 and parts[0] == "lib" and parts[1].startswith("libpython") and ".so" in parts[1]:
+            return True
+        if len(parts) == 4 and parts[0] == "lib" and parts[2] == "lib-dynload" and parts[3].endswith(".so"):
+            return True
+        return False
+
+    engine_wanted = [path for path in listing
+                     if path == "usr/bin/omaraw"
+                     or (path.startswith("usr/lib/omaraw/engine/") and ".so" in Path(path).name
+                         and not path.endswith("/"))]
+    ai_wanted = [path for path in listing if is_ai_binary(path)]
+    if "usr/bin/omaraw" not in engine_wanted:
         raise SystemExit(f"{package.name} has no usr/bin/omaraw")
+    wanted = engine_wanted + ai_wanted
+    ai_set = set(ai_wanted)
     libraries = set()
     with tempfile.TemporaryDirectory(prefix="omaraw-libraries.") as work:
         subprocess.run(["tar", "--zstd", "-xf", str(package), "-C", work, "--no-same-owner",
@@ -95,8 +114,11 @@ def needed(package):
                     continue
             dynamic = subprocess.run(["readelf", "-dW", str(file)], check=True,
                                      capture_output=True, text=True).stdout
-            libraries.update(NEEDED.findall(dynamic))
-    return sorted(library for library in libraries if library not in private)
+            private = ai_private if path in ai_set else engine_private
+            for library in NEEDED.findall(dynamic):
+                if library not in private:
+                    libraries.add(library)
+    return sorted(libraries)
 
 
 def manifest(arguments):

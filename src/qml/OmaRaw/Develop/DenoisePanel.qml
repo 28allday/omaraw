@@ -40,16 +40,25 @@ Column {
             onEditingFinished: v => root.denoise.strength = v / 100
         }
         CheckField {
-            width: parent.width; text: qsTr("Use GPU when faster"); checked: root.denoise.backend === "auto"
+            width: parent.width; text: qsTr("Use GPU when faster"); checkable: false; checked: root.denoise.backend === "auto"
             tip: qsTr("Tests Vulkan accuracy and speed, then chooses GPU or CPU automatically. Untick to use CPU.")
             onClicked: root.denoise.backend = root.denoise.backend === "auto" ? "cpu" : "auto"
         }
         SearchField {
+            id: isoOverrideField
             objectName: "aiDenoiseIsoOverride"; visible: root.denoise.detectedSensor !== "xtrans"
             width: parent.width; placeholder: qsTr("ISO override (blank uses photo)"); glyph: "camera"
             text: root.denoise.isoOverride > 0 ? root.denoise.isoOverride.toString() : ""
             tip: qsTr("Only needed for Bayer photos with missing ISO metadata. X-Trans does not use ISO conditioning.")
             onAccepted: value => { if (value.trim() === "") root.denoise.isoOverride = 0; else if (/^[0-9]+$/.test(value) && Number(value) <= 10000000) root.denoise.isoOverride = Number(value) }
+            onCleared: root.denoise.isoOverride = 0
+            Connections {
+                target: root.denoise
+                function onIsoOverrideChanged() {
+                    const next = root.denoise.isoOverride > 0 ? root.denoise.isoOverride.toString() : ""
+                    if (isoOverrideField.text !== next) isoOverrideField.text = next
+                }
+            }
         }
         Flow {
             width: parent.width; spacing: Theme.s1
@@ -60,7 +69,7 @@ Column {
                 tip: qsTr("Creates a DNG beside the original, keeps your edits and opens the new copy. The original stays unchanged.")
                 onClicked: root.denoise.apply()
             }
-            ToolButton { objectName: "saveAiDenoise"; text: qsTr("Save copy as…"); enabled: root.denoise.installed && engine.imageId >= 0 && !engine.busy; onClicked: saveDialog.open() }
+            ToolButton { objectName: "saveAiDenoise"; text: qsTr("Save copy as…"); enabled: root.denoise.installed && engine.imageId >= 0 && !engine.busy; onClicked: saveDialog.openForFile(engine.imagePath.replace(/\.[^/.]+$/, "") + "-denoised.dng") }
         }
         ToolButton { visible: root.denoise.after !== ""; text: qsTr("Show comparison"); onClicked: compare.open() }
     }
@@ -71,8 +80,8 @@ Column {
     }
     ToolButton { x: Theme.s3; visible: root.denoise.canCancel; text: qsTr("Cancel denoise"); onClicked: root.denoise.cancel() }
     FilePicker {
-        id: saveDialog; title: qsTr("Save denoised DNG copy"); fileMode: PathPicker.SaveFile
-        defaultSuffix: "dng"; selectedFile: engine.imagePath.replace(/\.[^/.]+$/, "") + "-denoised.dng"
+        id: saveDialog; title: qsTr("Save denoised DNG copy"); fileMode: PathPicker.SaveFile; allowReplace: false
+        defaultSuffix: "dng"; selectedFile: engine.imagePath !== "" ? backend.fileUrl(engine.imagePath.replace(/\.[^/.]+$/, "") + "-denoised.dng") : ""
         acceptLabel: qsTr("Save copy"); nameFilters: [qsTr("Digital negative (*.dng)")]
         onAccepted: root.denoise.saveCopy(selectedFile.toString())
     }

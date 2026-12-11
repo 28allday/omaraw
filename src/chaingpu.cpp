@@ -80,12 +80,18 @@ int ColourPipeline::chain(const oma_chain_stage_t *stages, int count, const floa
     }
 
     try {
-        std::shared_ptr<oma::gpu::Context> gpu;
+        std::shared_ptr<oma::gpu::Context> primaryGpu, gpu;
         {
             QMutexLocker lock(&m_mutex);
             if (!m_gpu) return 0; // resources have been released for shutdown
-            // No second Vulkan instance where the first found no device.
-            if (!m_gpu->capabilities().vulkan) return 0;
+            primaryGpu = m_gpu;
+            gpu = m_chainGpu;
+        }
+        if (!gpu) {
+            // Do not hold ColourPipeline::m_mutex while querying/initialising Vulkan.
+            if (!primaryGpu->capabilities().vulkan) return 0;
+            QMutexLocker lock(&m_mutex);
+            if (!m_gpu) return 0;
             if (!m_chainGpu) {
                 oma::gpu::Options options;
                 options.maxError = .002; options.meanError = .0001;
@@ -154,6 +160,8 @@ extern "C" int oma_chain_stage(const oma_chain_stage_t *stages, int count,
                                double cpu_ms, int (*cancelled)(void *), void *request) {
     return ColourPipeline::instance().chain(stages, count, input, output, width, height, cpu_ms, cancelled, request);
 }
+
+void oma_chain_cancel(void) { chainCancelled.store(true); }
 
 extern "C" void oma_chain_stats(unsigned long long *a, unsigned long long *o, unsigned long long *s) {
     if (a) *a = attempts.load();

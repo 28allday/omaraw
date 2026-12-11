@@ -12,7 +12,14 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QTemporaryFile>
 #include <algorithm>
+#ifdef Q_OS_UNIX
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 Importer::Importer(QObject *parent) : QObject(parent) {
     // Keep card I/O and interactive decoding responsive. Library-size jobs
@@ -100,7 +107,12 @@ QString Importer::targetPath(const ImportOptions &o, const QString &source, cons
     QString name = fi.fileName();
     if (o.rename == QLatin1String("date-name")) name = day.toString(QStringLiteral("yyyyMMdd")) + QLatin1Char('_') + fi.fileName();
     else if (o.rename == QLatin1String("prefix-seq")) {
-        const QString stem = o.prefix.isEmpty() ? QStringLiteral("IMG") : o.prefix;
+        QString stem = o.prefix.trimmed();
+        stem.replace(QLatin1Char('/'), QLatin1Char('_'));
+        stem.replace(QLatin1Char('\\'), QLatin1Char('_'));
+        stem.remove(QChar(u'\0'));
+        while (stem.startsWith(QLatin1Char('.'))) stem.remove(0, 1);
+        if (stem.isEmpty() || stem == QLatin1String(".") || stem == QLatin1String("..")) stem = QStringLiteral("IMG");
         name = stem + QLatin1Char('-') + QStringLiteral("%1").arg(seq, 4, 10, QLatin1Char('0')) + (fi.suffix().isEmpty() ? QString() : QLatin1Char('.') + fi.suffix());
     }
     return dir + QLatin1Char('/') + name;
@@ -185,6 +197,62 @@ static QString unusedTarget(const QString &target) {
     return {};
 }
 
+static bool moveSafe(const QString &source, const QString &out, QString *why, const std::atomic<bool> *cancel) {
+#ifdef Q_OS_UNIX
+    const QByteArray fromB = QFile::encodeName(source), toB = QFile::encodeName(out);
+    if (::rename(fromB.constData(), toB.constData()) == 0) return true;
+    if (errno != EXDEV) { *why = QString::fromLocal8Bit(std::strerror(errno)); return false; }
+    // Cross-filesystem move: stage, fsync, verify SHA-256, rename, fsync dir, then delete source.
+    const QString destDir = QFileInfo(out).absolutePath();
+    QTemporaryFile stage(destDir + QStringLiteral("/.omaraw-move-XXXXXX"));
+    stage.setAutoRemove(true);
+    if (!stage.open()) { *why = stage.errorString(); return false; }
+    QFile in(source);
+    if (!in.open(QIODevice::ReadOnly)) { *why = in.errorString(); return false; }
+    QCryptographicHash srcHash(QCryptographicHash::Sha256);
+    QByteArray buf(256 * 1024, Qt::Uninitialized);
+    for (;;) {
+        if (cancel && cancel->load()) { *why = QStringLiteral("cancelled"); return false; }
+        const qint64 n = in.read(buf.data(), buf.size());
+        if (n < 0) { *why = in.errorString(); return false; }
+        if (n == 0) break;
+        srcHash.addData(QByteArrayView(buf.constData(), n));
+        qint64 off = 0;
+        while (off < n) {
+            const qint64 w = stage.write(buf.constData() + off, n - off);
+            if (w <= 0) { *why = stage.errorString(); return false; }
+            off += w;
+        }
+    }
+    in.close();
+    if (!stage.flush() || ::fsync(stage.handle()) != 0) { *why = QStringLiteral("Could not flush moved file to disk"); return false; }
+    const QString stagedPath = stage.fileName();
+    stage.close();
+    const QString dstHash = Importer::sha256(stagedPath, cancel);
+    if (dstHash.isEmpty() || dstHash != QString::fromLatin1(srcHash.result().toHex())) {
+        *why = cancel && cancel->load() ? QStringLiteral("cancelled") : QStringLiteral("moved copy did not verify; original kept");
+        return false;
+    }
+    const QByteArray stagedB = QFile::encodeName(stagedPath);
+    if (::rename(stagedB.constData(), toB.constData()) != 0) {
+        *why = QString::fromLocal8Bit(std::strerror(errno)); return false;
+    }
+    stage.setAutoRemove(false);
+    const int dfd = ::open(QFile::encodeName(destDir).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+    if (!QFile::remove(source)) {
+        *why = QStringLiteral("Copied to destination, but could not remove original");
+        return true;
+    }
+    return true;
+#else
+    QFile src(source);
+    if (src.rename(out)) return true;
+    *why = src.errorString();
+    return false;
+#endif
+}
+
 static QString placeFile(const ImportOptions &o, const QString &source, const QString &target, QString *why,
                          const std::atomic<bool> *cancel = nullptr, Catalog *catalog = nullptr) {
     QDir().mkpath(QFileInfo(target).absolutePath());
@@ -194,8 +262,8 @@ static QString placeFile(const ImportOptions &o, const QString &source, const QS
     const int journal = catalog && move ? catalog->journalMove(source, out) : 0;
     if (catalog && move && !journal) { *why = catalog->lastError(); return {}; }
     QFile src(source);
-    const bool ok = move ? src.rename(out) : src.copy(out);
-    if (!ok) { if (journal) catalog->journalDone(journal); *why = src.errorString(); return QString(); }
+    const bool ok = move ? moveSafe(source, out, why, cancel) : src.copy(out);
+    if (!ok) { if (journal) catalog->journalDone(journal); if (why->isEmpty()) *why = src.errorString(); return QString(); }
     if (o.mode == QLatin1String("verify")) {
         const QString a = Importer::sha256(source, cancel), b = Importer::sha256(out, cancel);
         // A cancelled or mismatched verify says nothing good about the copy,
@@ -270,6 +338,7 @@ QString Importer::selectionError(const QString &canonicalFolder, const QString &
 }
 
 void Importer::run(const QString &catalogPath, const QString &folder, const ImportOptions &options, const QString &cacheDir) {
+    m_previewCancel = false;
     m_copied = 0; m_duplicates = 0; m_failed = 0; m_backedUp = 0; m_backupFailed = 0; m_cancelled = false;
     m_sidecarEdits.clear();
     Catalog cat(QStringLiteral("import-%1").arg(reinterpret_cast<quintptr>(QThread::currentThreadId())));

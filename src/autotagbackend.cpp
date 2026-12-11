@@ -21,7 +21,9 @@ void Backend::setupAutoTags() {
         const int id=job.value("id").toInt(); const auto asset=m_catalog.asset(id);
         QString failure=error;
         // A moved/deleted photo must not receive a stale worker result.
-        if (asset.id && asset.path==job.value("path").toString()) {
+        // On a fatal worker error (crash/timeout/model failure), leave the
+        // innocent in-flight photo queued instead of permanently marking it error.
+        if (!fatal && asset.id && asset.path==job.value("path").toString()) {
             const QFileInfo file(asset.path);
             if (failure.isEmpty() && (file.size()!=job.value("size").toLongLong()
                 || file.lastModified().toMSecsSinceEpoch()!=job.value("mtime").toLongLong()))

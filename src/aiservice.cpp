@@ -44,7 +44,12 @@ AiService::AiService(EngineService *engine) : QObject(engine), m_engine(engine) 
             if (exit == 0) m_repairRequired = false;
             if (exit == 0 && installed()) { setBusy(false); m_status = tr("Local AI tools are ready."); emit changed(); }
             else failed(tr("AI setup failed. %1").arg(m_errors.right(1500).trimmed()));
-        } else if (m_busy && !m_sourcePending) failed(tr("The AI worker stopped. Try again with CPU selected."));
+        } else if (m_busy && !m_sourcePending) {
+            const QString detail = QString::fromUtf8(m_errors).right(600).trimmed();
+            failed(detail.isEmpty()
+                ? tr("The AI worker stopped. Try again with CPU selected.")
+                : tr("The AI worker stopped: %1").arg(detail));
+        }
     });
     auto invalidate = [this] {
         // Creating the editable mask itself advances the edit revision.
@@ -391,13 +396,18 @@ void AiService::requestMask() {
 
 void AiService::send(const QVariantMap &request) {
     m_idle.stop();
+    QVariantMap message = request; message["id"] = ++m_request; m_action = message.value("action").toString();
+    setBusy(true); m_timeout.start(5 * 60 * 1000);
     if (m_process.state() == QProcess::NotRunning) {
         if (!prepareScripts()) { failed(tr("Cannot prepare local AI tools.")); return; }
         m_process.start(home() + "/venv/bin/python", {"-I", "-B", "-u", home() + "/scripts/worker.py", "--home", home(), "--backend", m_gpu ? "vulkan" : "cpu"});
+        if (!m_busy || m_process.state() == QProcess::NotRunning) return;
     }
-    QVariantMap message = request; message["id"] = ++m_request; m_action = message.value("action").toString();
-    setBusy(true); m_timeout.start(5 * 60 * 1000);
-    m_process.write(QJsonDocument::fromVariant(message).toJson(QJsonDocument::Compact) + '\n');
+    const QByteArray payload = QJsonDocument::fromVariant(message).toJson(QJsonDocument::Compact) + '\n';
+    if (m_process.write(payload) != payload.size()) {
+        stopProcess();
+        failed(tr("Could not send request to local AI tools."));
+    }
 }
 
 void AiService::readOutput() {

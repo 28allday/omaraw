@@ -26,6 +26,10 @@ public:
     static QString sourceFor(const QString &path, qint64 mtime, int maxEdge, int rev = 0, int variant = 0);
     // Replace the cached thumbnail for a path (an edited render). Returns the file written.
     static QString store(const QString &cacheDir, const QString &path, qint64 mtime, int maxEdge, const QImage &img, int variant = 0);
+    // Synchronised cache mutations for path moves, variant creation and variant promotion.
+    static void moveEntry(const QString &cacheDir, const QString &fromPath, const QString &toPath, qint64 mtime, int edge, int variant);
+    static void copyEntry(const QString &cacheDir, const QString &path, qint64 mtime, int edge, int fromVariant, int toVariant);
+    static void swapEntries(const QString &cacheDir, const QString &path, qint64 mtime, int edge, int variantA, int variantB);
     QString cacheDir() const { return m_cacheDir; }
     // Where an unconfigured provider keeps its cache. Callers that only want
     // the directory use this rather than building a whole provider.

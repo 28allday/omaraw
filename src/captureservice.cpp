@@ -220,9 +220,20 @@ CaptureService::CaptureService(QObject *parent, CaptureTransport *transport) : Q
 }
 
 CaptureService::~CaptureService() {
-    QMetaObject::invokeMethod(m_worker, "close", Qt::BlockingQueuedConnection);
-    m_thread.quit();
-    m_thread.wait();
+    m_frameTimer.stop();
+    m_listenTimer.stop();
+    if (!m_timedOut) {
+        QMetaObject::invokeMethod(m_worker, "close", Qt::BlockingQueuedConnection);
+        m_thread.quit();
+        m_thread.wait();
+    } else {
+        m_worker->disconnect(this);
+        m_thread.quit();
+        if (!m_thread.wait(500)) {
+            m_thread.terminate();
+            m_thread.wait(500);
+        }
+    }
 }
 
 void CaptureService::start() {
@@ -379,11 +390,14 @@ QString CaptureService::expandTemplate(const QString &tpl, const QString &sessio
     out.replace(QLatin1String("{time}"), when.toString(QStringLiteral("HHmmss")));
     QString m = model; m.replace(QLatin1Char(' '), QLatin1Char('-'));
     out.replace(QLatin1String("{model}"), m);
-    // A file name, not a path.
+    // A file name, not a path, and no control characters/newlines that split transport output.
     out.replace(QLatin1Char('/'), QLatin1Char('-'));
-    static const QString bad = QStringLiteral("\\:*?\"<>|");
+    static const QString bad = QStringLiteral("\\:*?\"<>|\r\n\t");
     for (const QChar c : bad) out.remove(c);
-    return out.isEmpty() ? QStringLiteral("capture") : out;
+    out.remove(QChar(u'\0'));
+    out = out.trimmed();
+    while (out.startsWith(QLatin1Char('.'))) out.remove(0, 1);
+    return (out.isEmpty() || out == QLatin1String(".") || out == QLatin1String("..")) ? QStringLiteral("capture") : out;
 }
 
 QString CaptureService::nextName() const {

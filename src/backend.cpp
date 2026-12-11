@@ -192,7 +192,12 @@ Backend::Backend(QObject *parent) : QObject(parent), m_catalog(catalogConnection
 Backend::~Backend() {
     stopAutoTags();
     cancelImportPreview();
+    if (m_pathListingCancel) m_pathListingCancel->store(true);
     if (m_watchScan) { m_watchScanCancel = true; m_watchScan->wait(); delete m_watchScan; m_watchScan = nullptr; }
+    for (const QPointer<QThread> &t : std::as_const(m_bgThreads)) {
+        if (t && t->isRunning()) t->wait();
+    }
+    m_bgThreads.clear();
 }
 
 void Backend::setReducedMotion(bool on) {
@@ -290,21 +295,24 @@ QString Backend::relinkPhoto(int id, const QString &fileOrUrl) {
 // the window, and every lock it has, until it finishes on its own.
 bool Backend::waitOffThread(const std::function<void(std::atomic<int> &, const std::atomic<bool> &)> &work, const std::function<QString(int)> &progress) {
     if (m_offThread) { setStatus(tr("Another file job is still running")); return false; }
+    const QString catalogBefore = m_catalog.path();
+    QPointer<Backend> self(this);
     m_offThread = true; m_offThreadCancel = false;
     emit fileJobChanged();
-    const auto done = qScopeGuard([this] { m_offThread = false; emit fileJobChanged(); });
+    const auto done = qScopeGuard([self] { if (self) { self->m_offThread = false; emit self->fileJobChanged(); } });
     std::atomic<int> step{0};
     QEventLoop loop;
     QThread *worker = QThread::create([&] { work(step, m_offThreadCancel); });
     connect(worker, &QThread::finished, &loop, &QEventLoop::quit);
     QTimer ticker; ticker.setInterval(250);
-    connect(&ticker, &QTimer::timeout, this, [&] { setStatus(progress(step.load())); });
+    connect(&ticker, &QTimer::timeout, this, [&] { if (self) setStatus(progress(step.load())); });
     worker->start(); ticker.start();
     if (!worker->isFinished()) loop.exec();
     // Still running: the application is quitting (quit() ends every event
     // loop, this one included). Stop it rather than wait for the whole job.
     if (!worker->isFinished()) m_offThreadCancel = true;
     worker->wait(); delete worker;
+    if (!self || m_catalog.path() != catalogBefore) return false;
     if (m_offThreadCancel) { setStatus(tr("Stopped")); return false; }
     return true;
 }
@@ -528,6 +536,8 @@ QVariantMap Backend::browseFolder(const QString &pathOrUrl) const {
 }
 
 int Backend::requestPathListing(const QString &pathOrUrl, bool showHidden, bool foldersOnly, const QStringList &nameFilters) {
+    if (m_pathListingCancel) m_pathListingCancel->store(true);
+    const auto cancel = m_pathListingCancel = std::make_shared<std::atomic<bool>>(false);
     const int request = ++m_folderListingRequest;
     const QString path = localPath(pathOrUrl);
     struct Listing { QVariantList entries; QString error; };
@@ -535,7 +545,8 @@ int Backend::requestPathListing(const QString &pathOrUrl, bool showHidden, bool 
     // Read actual paths, without parsing their #, ? or % characters as URLs.
     // A slow drive must not stop the interface. Results carry a request ID so
     // each picker can discard an older scan after navigating somewhere else.
-    auto *worker = QThread::create([path, showHidden, foldersOnly, nameFilters, result] {
+    auto *worker = QThread::create([path, showHidden, foldersOnly, nameFilters, cancel, result] {
+        if (cancel->load()) return;
         const QFileInfo info(path);
         if (!info.isDir() || !info.isReadable() || !info.isExecutable()) {
             result->error = tr("This folder is no longer available. Check the path or reconnect the drive.");
@@ -546,6 +557,7 @@ int Backend::requestPathListing(const QString &pathOrUrl, bool showHidden, bool 
         if (showHidden) filters |= QDir::Hidden;
         const auto entries = QDir(path).entryInfoList(filters, QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
         for (const auto &entry : entries) {
+            if (cancel->load()) return;
             if (entry.isDir() && !entry.isExecutable()) continue;
             if (!entry.isDir() && !nameFilters.isEmpty() && !QDir::match(nameFilters, entry.fileName())) continue;
             QVariantMap item{{QStringLiteral("name"), entry.fileName()},
@@ -561,8 +573,11 @@ int Backend::requestPathListing(const QString &pathOrUrl, bool showHidden, bool 
             result->entries.append(item);
         }
     });
-    connect(worker, &QThread::finished, this, [this, request, result] {
-        emit pathListingReady(request, result->entries, result->error);
+    m_bgThreads.removeAll(nullptr);
+    m_bgThreads.append(worker);
+    connect(worker, &QThread::finished, this, [this, worker, request, cancel, result] {
+        m_bgThreads.removeAll(worker);
+        if (!cancel->load()) emit pathListingReady(request, result->entries, result->error);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
@@ -714,6 +729,8 @@ bool Backend::switchCatalog(const QString &fileOrUrl) {
 
 void Backend::dailyBackup() {
     if (!m_autoBackup || !m_catalog.isOpen()) return;
+    if (importing() || (m_engine && !m_engine->maintenanceReady()
+        && (m_engine->available() || QFileInfo::exists(CatalogBackup::engineLibrary(m_catalog.path()))))) return;
     const QString key = QStringLiteral("catalog/lastCompleteBackup/") + QString::fromLatin1(QCryptographicHash::hash(m_catalog.path().toUtf8(), QCryptographicHash::Sha256).toHex());
     const QDateTime last = QSettings().value(key).toDateTime();
     if (last.isValid() && last.secsTo(QDateTime::currentDateTime()) < 24 * 3600) return;
@@ -1030,7 +1047,11 @@ Metadata::Sidecar Backend::sidecarData(const AssetRecord &r) const {
 bool Backend::storeMetadata(const AssetRecord &r, const Metadata::SidecarEdit *edit, QString *error) {
     const bool inFile = m_embedXmp && Metadata::embeddable(r.path);
     if (inFile ? !Metadata::writeEmbedded(r.path, sidecarData(r), edit, error) : !Metadata::writeSidecar(r.path, sidecarData(r), edit, error)) return false;
-    if (inFile && m_engine) m_engine->sourceRewritten(r.path);
+    if (inFile) {
+        const QFileInfo fi(r.path);
+        if (fi.exists()) m_catalog.updateFileStats(r.path, fi.size(), fi.lastModified().toSecsSinceEpoch());
+        if (m_engine) m_engine->sourceRewritten(r.path);
+    }
     m_catalog.setSidecarSeen({r.id}, sidecarMtime(r.path));
     return true;
 }
@@ -1202,6 +1223,7 @@ void Backend::restoreBrowsingSession() {
 }
 
 bool Backend::openCatalog(const QString &path) {
+    if (m_offThread) { setStatus(tr("Wait for the current file job to finish before opening another catalog")); return false; }
     saveBrowsingSession();
     m_restoringBrowsing = true;
     const auto restoring = qScopeGuard([this] { m_restoringBrowsing = false; saveBrowsingSession(); });
@@ -1395,6 +1417,7 @@ void Backend::refresh(bool preservePosition) {
     } else if (selChanged) {
         if (!m_currentId)
             for (int id : ids) if (m_selection.contains(id)) { m_currentId = id; m_anchorId = id; break; }
+        if (m_currentId) m_model.selectionChanged({m_currentId});
         emit selectionChanged();
     }
     refreshCounts();
@@ -1518,8 +1541,11 @@ QVariantList Backend::albums() const {
     for (const QVariant &v : m_catalog.albums(false)) {
         QVariantMap m = v.toMap();
         int cover = m.value(QStringLiteral("cover")).toInt();
-        if (!cover) { const QVector<int> first = m_catalog.albumOrder(m.value(QStringLiteral("id")).toInt()); if (!first.isEmpty()) cover = first.first(); }
-        const AssetRecord r = cover ? m_catalog.asset(cover) : AssetRecord();
+        AssetRecord r = cover ? m_catalog.asset(cover) : AssetRecord();
+        if (!r.id) {
+            const QVector<int> first = m_catalog.albumOrder(m.value(QStringLiteral("id")).toInt());
+            if (!first.isEmpty()) r = m_catalog.asset(first.first());
+        }
         m[QStringLiteral("thumb")] = r.id ? Thumbnailer::sourceFor(r.path, r.mtime, m_thumbEdge, r.editRev, r.variant) : QString();
         out << m;
     }
@@ -1687,7 +1713,7 @@ int Backend::requestImportPreview(const QString &pathOrUrl, bool recursive) {
         const QString connection = QStringLiteral("import-preview-%1").arg(reinterpret_cast<quintptr>(QThread::currentThreadId()));
         {
             auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY")); db.setDatabaseName(catalog);
+            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000")); db.setDatabaseName(catalog);
             if (!db.open()) result->error = tr("Cannot read the catalog for import review.");
             else {
                 QSqlQuery query(db);
@@ -1716,7 +1742,10 @@ int Backend::requestImportPreview(const QString &pathOrUrl, bool recursive) {
         result->preview = {{"folder", folder.absoluteFilePath()}, {"name", folder.fileName()},
             {"count", files.size()}, {"bytes", bytes}, {"size", Metadata::formatSize(bytes)}, {"files", files}};
     });
-    connect(worker, &QThread::finished, this, [this, request, cancel, result] {
+    m_bgThreads.removeAll(nullptr);
+    m_bgThreads.append(worker);
+    connect(worker, &QThread::finished, this, [this, worker, request, cancel, result] {
+        m_bgThreads.removeAll(worker);
         if (!cancel->load()) emit importPreviewReady(request, result->preview, result->error);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -2131,6 +2160,7 @@ void Backend::removeSelectionFromCatalog() {
 }
 
 int Backend::moveSelectionToTrash() {
+    if (m_offThread) { setStatus(tr("Wait for the current file job to finish first")); return 0; }
     // Masters only: variants share the file and go with it.
     QSet<QString> paths; QVector<int> ids;
     for (int id : targets(0)) { const AssetRecord r = m_catalog.asset(id); if (r.id && !paths.contains(r.path)) { paths.insert(r.path); ids << id; } }
@@ -2138,7 +2168,11 @@ int Backend::moveSelectionToTrash() {
     QVector<int> gone;
     for (int id : ids) {
         const AssetRecord r = m_catalog.asset(id);
-        if (QFile::exists(r.path) && !QFile::moveToTrash(r.path)) { if (firstError.isEmpty()) firstError = tr("could not move %1 to the trash").arg(r.filename); continue; }
+        if (!QFile::exists(r.path)) {
+            if (firstError.isEmpty()) firstError = tr("%1 is offline; remove it from the catalog instead").arg(r.filename);
+            continue;
+        }
+        if (!QFile::moveToTrash(r.path)) { if (firstError.isEmpty()) firstError = tr("could not move %1 to the trash").arg(r.filename); continue; }
         for (const QString &sc : Metadata::sidecarNames(r.path)) if (QFile::exists(sc)) QFile::moveToTrash(sc);
         ++moved;
         for (int vid : m_catalog.assetIdsForPath(r.path)) { gone << vid; if (m_engine) m_engine->removeImage(r.path, m_catalog.asset(vid).variant); }
@@ -2185,7 +2219,8 @@ QString Backend::moveFile(int id, const QString &newPath) {
     const QString engineError = moveEngineError();
     if (!engineError.isEmpty()) return engineError;
     if (!QFile::exists(from)) return tr("%1 is offline").arg(r.filename);
-    if (QFile::exists(to)) return tr("%1 already exists").arg(to);
+    const QFileInfo toInfo(to);
+    if (toInfo.exists() || toInfo.isSymLink()) return tr("%1 already exists").arg(to);
     if (!QDir(QFileInfo(to).absolutePath()).exists()) return tr("%1 does not exist").arg(QFileInfo(to).absolutePath());
     if (m_catalog.assetExists(to)) return tr("%1 is already in the catalog").arg(to);
     const QStringList sourceSidecars = Metadata::sidecarNames(from);
@@ -2236,12 +2271,8 @@ void Backend::followMovedFile(const QString &from, const QString &to) {
     for (int vid : m_catalog.assetIdsForPath(to)) {
         const AssetRecord v = m_catalog.asset(vid);
         // The grid's size and the full edited render; every other size is made again from the latter.
-        for (const int edge : {m_thumbEdge, 0}) {
-            const QString oldKey = Thumbnailer::existingPath(cache, from, v.mtime, edge, v.variant);
-            const QString newKey = Thumbnailer::filePath(cache, to, v.mtime, edge, v.variant);
-            QDir().mkpath(QFileInfo(newKey).absolutePath());
-            if (QFile::exists(oldKey)) { QFile::remove(newKey); QFile::rename(oldKey, newKey); }
-        }
+        for (const int edge : {m_thumbEdge, 0})
+            Thumbnailer::moveEntry(cache, from, to, v.mtime, edge, v.variant);
     }
     const QString error = moveEngineError();
     if (!error.isEmpty() || !m_engine) finishMovedFile(from, to, error);
@@ -3079,12 +3110,8 @@ void Backend::setEngine(EngineService *engine) {
         // Start out looking like the source: copy its cached thumbnail.
         const AssetRecord r = m_catalog.asset(id);
         const QString dir = Thumbnailer::defaultCacheDir();
-        for (const int edge : {m_thumbEdge, 0}) {
-            const QString from = Thumbnailer::existingPath(dir, r.path, r.mtime, edge, variant);
-            const QString to = Thumbnailer::filePath(dir, r.path, r.mtime, edge, r.variant);
-            QDir().mkpath(QFileInfo(to).absolutePath());
-            if (QFile::exists(from)) { QFile::remove(to); QFile::copy(from, to); }
-        }
+        for (const int edge : {m_thumbEdge, 0})
+            Thumbnailer::copyEntry(dir, r.path, r.mtime, edge, variant, r.variant);
         setStatus(tr("Created %1 of %2").arg(variantLabel(r), r.filename));
         refresh();
         emit variantsChanged();
@@ -3094,10 +3121,13 @@ void Backend::setEngine(EngineService *engine) {
         if (!err.isEmpty()) qWarning() << "engine remove" << path << variant << err;
     });
     connect(engine, &EngineService::versionsSwapped, this, [this](const QString &path, int a, int b, const QString &err) {
-        Q_UNUSED(b)
         const int id = m_catalog.idForPath(path, a); // the variant being promoted (a > 0)
         if (!err.isEmpty() || !id) { setStatus(tr("Could not promote the variant: %1").arg(err)); return; }
+        const AssetRecord before = m_catalog.asset(id);
         if (!m_catalog.promoteVariant(id)) { setStatus(tr("Could not promote the variant: %1").arg(m_catalog.lastError())); return; }
+        const QString dir = Thumbnailer::defaultCacheDir();
+        for (const int edge : {m_thumbEdge, 0})
+            Thumbnailer::swapEntries(dir, before.path, before.mtime, edge, a, b);
         setStatus(tr("Promoted to master"));
         m_model.invalidateAll();
         refresh();
@@ -3383,6 +3413,7 @@ int Backend::sheetLongEdge(const QVariantMap &options) const { return Sheets::lo
 void Backend::setCopyright(const QString &text, int id) {
     const QVector<int> t = targets(id);
     if (t.isEmpty() || !m_catalog.setCopyright(t, text.trimmed())) return;
+    syncSidecars(t);
     m_model.invalidate(t);
     emit selectionChanged();
     setStatus(tr("Copyright set on %1 photo%2").arg(t.size()).arg(t.size() == 1 ? "" : "s"));
@@ -3409,6 +3440,7 @@ void Backend::setCaption(const QString &text, int id) {
 void Backend::setCreator(const QString &text, int id) {
     const QVector<int> t = targets(id);
     if (t.isEmpty() || !m_catalog.setCreator(t, text.trimmed())) return;
+    syncSidecars(t);
     m_model.invalidate(t);
     emit selectionChanged();
     setStatus(tr("Creator set on %1 photo%2").arg(t.size()).arg(t.size() == 1 ? "" : "s"));
@@ -3458,10 +3490,12 @@ void Backend::stackSelection() {
     if (t.contains(m_currentId)) m_catalog.setStackTop(m_currentId);
     m_expandedStacks.remove(stack);
     const QVector<int> members = m_catalog.stackMembers(stack);
-    m_selection = {members.first()};
-    m_currentId = members.first();
-    m_anchorId = m_currentId;
-    setStatus(tr("Stacked %1 photos · top: %2").arg(members.size()).arg(m_catalog.asset(m_currentId).filename));
+    if (!members.isEmpty()) {
+        m_selection = {members.first()};
+        m_currentId = members.first();
+        m_anchorId = m_currentId;
+        setStatus(tr("Stacked %1 photos · top: %2").arg(members.size()).arg(m_catalog.asset(m_currentId).filename));
+    }
     refresh();
     emit selectionChanged();
 }
@@ -3513,7 +3547,7 @@ void Backend::toggleStack(int id) {
         m_expandedStacks.remove(r.stackId);
         // Land on the top so the selection does not vanish with the members.
         const QVector<int> members = m_catalog.stackMembers(r.stackId);
-        m_selection = {members.first()}; m_currentId = members.first(); m_anchorId = m_currentId;
+        if (!members.isEmpty()) { m_selection = {members.first()}; m_currentId = members.first(); m_anchorId = m_currentId; }
     } else {
         m_expandedStacks.insert(r.stackId);
     }

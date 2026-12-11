@@ -115,10 +115,12 @@ Rectangle {
             if (!root.nativeComparison || engine.cropMode || root.comparisonWidth <= 0) {
                 engine.setOriginalDetailView(0, 0, 0, 0, 0)
             } else if (root.compareMode === "side") {
+                if (sideImage.width <= 0 || sideImage.height <= 0) { engine.setOriginalDetailView(0, 0, 0, 0, 0); return }
                 engine.setOriginalDetailView(-sideImage.x / sideImage.width, -sideImage.y / sideImage.height,
                     sidePane.width / sideImage.width, sidePane.height / sideImage.height,
                     sideImage.width * root.displayScale / root.comparisonWidth)
             } else {
+                if (splitImage.width <= 0 || splitImage.height <= 0) { engine.setOriginalDetailView(0, 0, 0, 0, 0); return }
                 const x = Math.max(0, view.contentX - img.x - splitImage.x), y = Math.max(0, view.contentY - img.y - splitImage.y)
                 const right = Math.min(img.width * root.splitAt, view.contentX - img.x + view.width) - splitImage.x
                 engine.setOriginalDetailView(x / splitImage.width, y / splitImage.height, Math.max(0, right - x) / splitImage.width,
@@ -250,7 +252,7 @@ Rectangle {
         }
         function wheelZoom(event, point) {
             const steps = PhotoZoom.steps(event)
-            if (!steps || !hasImage) { event.accepted = false; return }
+            if (!steps || !hasImage || engine.fullWidth <= 0) { event.accepted = false; return }
             const anchor = PhotoZoom.anchor(view, img, point)
             recenterAfterZoom = false
             wheelZooming = true
@@ -511,17 +513,25 @@ Rectangle {
             cursorShape: Qt.CrossCursor
             preventStealing: true
             property point start: Qt.point(0, 0)
+            property int pressedImage: -1
             Keys.onShortcutOverride: event => { if (event.key === Qt.Key_Escape) event.accepted = true }
             Keys.onEscapePressed: { root.picked(); root.forceActiveFocus() }
-            onPressed: mouse => start = Qt.point(mouse.x, mouse.y)
+            onPressed: mouse => { start = Qt.point(mouse.x, mouse.y); pressedImage = engine.imageId }
+            onCanceled: pressedImage = -1
             onReleased: mouse => {
+                if (pressedImage !== engine.imageId || width <= 0 || height <= 0) { pressedImage = -1; return }
+                pressedImage = -1
+                const x0 = Math.max(0, Math.min(1, start.x / width))
+                const y0 = Math.max(0, Math.min(1, start.y / height))
+                const x1 = Math.max(0, Math.min(1, mouse.x / width))
+                const y1 = Math.max(0, Math.min(1, mouse.y / height))
                 if (root.pickChannel === 3) {
-                    engine.pickColourRange(start.x / width, start.y / height, mouse.x / width, mouse.y / height, root.colourRangeNew)
+                    engine.pickColourRange(x0, y0, x1, y1, root.colourRangeNew)
                     engine.maskShown = true
                 } else if (root.pickChannel === 4) {
-                    engine.pickLuminosity(start.x / width, start.y / height, mouse.x / width, mouse.y / height)
+                    engine.pickLuminosity(x0, y0, x1, y1)
                     engine.maskShown = true
-                } else engine.pickRange(root.pickChannel, Math.max(0, Math.min(1, mouse.x / width)), Math.max(0, Math.min(1, mouse.y / height)))
+                } else engine.pickRange(root.pickChannel, x1, y1)
                 root.picked()
             }
             Rectangle {
@@ -554,6 +564,7 @@ Rectangle {
         AiSelectionOverlay {
             x: img.x; y: img.y; width: img.width; height: img.height
             visible: engine.ai.mode !== "" && view.hasImage && !root.cropMode
+            viewport: Qt.rect(view.contentX - img.x, view.contentY - img.y, view.width, view.height)
             z: 15
         }
         TapHandler {

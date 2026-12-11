@@ -354,6 +354,13 @@ Item {
                   font.family: Theme.fontFamily; font.pixelSize: Theme.fsControl
                   background: Rectangle { color: Theme.inputBg; radius: Theme.rControl; border.color: metadataField.activeFocus ? Theme.accent : Theme.border }
                   onTextEdited: { const values = Object.assign({}, root.metadata); values[modelData.key] = text; root.metadata = values }
+                  Connections {
+                      target: root
+                      function onMetadataChanged() {
+                          const next = root.metadata[metadataField.modelData.key] || ""
+                          if (metadataField.text !== next) metadataField.text = next
+                      }
+                  }
               }
           }
           Text {

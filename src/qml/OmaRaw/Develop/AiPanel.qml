@@ -53,7 +53,7 @@ Column {
     Column {
         width: parent.width; spacing: Theme.s2; visible: root.selecting
         CheckField {
-            width: parent.width; text: qsTr("Use GPU for selection"); checked: engine.ai.useGpu; enabled: !engine.ai.busy
+            width: parent.width; text: qsTr("Use GPU for selection"); checkable: false; checked: engine.ai.useGpu; enabled: !engine.ai.busy
             tip: qsTr("Optional Vulkan acceleration. CPU works on every supported machine and may be faster on integrated graphics. Removal currently uses CPU.")
             onClicked: engine.ai.useGpu = !engine.ai.useGpu
         }
@@ -130,9 +130,9 @@ Column {
                 }
             }
             ToolButton { objectName: "applyAiRemoval"; text: qsTr("Apply removal"); visible: engine.ai.result !== ""; enabled: !engine.ai.busy; onClicked: engine.ai.apply() }
-            ToolButton { objectName: "saveAiCopy"; text: qsTr("Save rendered DNG…"); visible: engine.ai.result !== ""; enabled: !engine.ai.busy; onClicked: saveDialog.open() }
+            ToolButton { objectName: "saveAiCopy"; text: qsTr("Save rendered DNG…"); visible: engine.ai.result !== ""; enabled: !engine.ai.busy; onClicked: saveDialog.openForFile(engine.imagePath.replace(/\.[^/.]+$/, "") + "-removed.dng") }
         }
-        CheckField { visible: engine.ai.result !== ""; text: qsTr("Show removal preview"); checked: engine.ai.showResult; onClicked: engine.ai.showResult = !engine.ai.showResult }
+        CheckField { visible: engine.ai.result !== ""; text: qsTr("Show removal preview"); checkable: false; checked: engine.ai.showResult; onClicked: engine.ai.showResult = !engine.ai.showResult }
     }
     Text {
         width: parent.width; wrapMode: Text.WordWrap; textFormat: Text.PlainText
@@ -142,8 +142,8 @@ Column {
     ToolButton { text: qsTr("Cancel"); visible: root.selecting || engine.ai.busy; enabled: !engine.ai.creatingMask; onClicked: engine.ai.cancel() }
     FilePicker {
         id: saveDialog
-        title: qsTr("Save AI removal DNG"); fileMode: PathPicker.SaveFile; defaultSuffix: "dng"
-        selectedFile: engine.imagePath.replace(/\.[^/.]+$/, "") + "-removed.dng"
+        title: qsTr("Save AI removal DNG"); fileMode: PathPicker.SaveFile; defaultSuffix: "dng"; allowReplace: false
+        selectedFile: engine.imagePath !== "" ? backend.fileUrl(engine.imagePath.replace(/\.[^/.]+$/, "") + "-removed.dng") : ""
         acceptLabel: qsTr("Save copy")
         nameFilters: [qsTr("DNG photographs (*.dng)")]
         onAccepted: engine.ai.saveCopy(selectedFile.toString())

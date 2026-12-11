@@ -71,17 +71,26 @@ std::vector<Pair> corresponding(const QImage &reference,const QImage &target) {
     int edges=0;
     for(int y=1;y<n-1;++y)for(int x=1;x<n-1;++x) {
         const auto *r=reinterpret_cast<const float *>(a.constScanLine(y))+4*x,*t=reinterpret_cast<const float *>(b.constScanLine(y))+4*x;
-        if(r[3]<.99f || t[3]<.99f)continue;
+        if(!std::isfinite(r[0]) || !std::isfinite(r[1]) || !std::isfinite(r[2]) || !std::isfinite(r[3])
+            || !std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2]) || !std::isfinite(t[3])
+            || r[3]<.99f || t[3]<.99f) continue;
         Pair pair;std::copy(r,r+3,pair.ref.rgb);std::copy(t,t+3,pair.target.rgb);describe(pair.ref);describe(pair.target);
-        if(pair.ref.y<.025 || pair.ref.y>.975 || pair.target.y<.025 || pair.target.y>.975)continue;
+        if(!std::isfinite(pair.ref.y) || !std::isfinite(pair.target.y)
+            || pair.ref.y<.025 || pair.ref.y>.975 || pair.target.y<.025 || pair.target.y>.975) continue;
         pairs.push_back(pair);
         // Correlate local edge locations/directions, not the global histogram.
         double da[2],db[2];
+        bool validEdge = true;
         for(int axis=0;axis<2;++axis) {
             const auto *rr=axis?reinterpret_cast<const float *>(a.constScanLine(y+1))+4*x:r+4;
             const auto *tt=axis?reinterpret_cast<const float *>(b.constScanLine(y+1))+4*x:t+4;
+            if(!std::isfinite(rr[0]) || !std::isfinite(rr[1]) || !std::isfinite(rr[2])
+                || !std::isfinite(tt[0]) || !std::isfinite(tt[1]) || !std::isfinite(tt[2])) { validEdge = false; break; }
             da[axis]=oma_match_encode(qMax(0.f,oma_match_luma(rr)))-pair.ref.y;
             db[axis]=oma_match_encode(qMax(0.f,oma_match_luma(tt)))-pair.target.y;
+        }
+        if(!validEdge) continue;
+        for(int axis=0;axis<2;++axis) {
             dot+=da[axis]*db[axis];aa+=da[axis]*da[axis];bb+=db[axis]*db[axis];
         }
         const double na=std::hypot(da[0],da[1]),nb=std::hypot(db[0],db[1]);

@@ -115,7 +115,7 @@ Image::Image(int w, int h) : width(w), height(h) {
 }
 bool ImageView::valid() const {
     return width > 0 && height > 0 && uint64_t(width) * height <= (1ULL << 28)
-        && pixels && rowBytes >= size_t(width) * 16 && rowBytes % sizeof(float) == 0
+        && pixels && rowBytes >= size_t(width) * 16 && rowBytes % 16 == 0
         && rowBytes <= SIZE_MAX / size_t(height);
 }
 bool Image::valid() const { return view().valid() && rgba.size() == size_t(width) * height * 4; }
@@ -263,16 +263,26 @@ struct Context::State {
         params.allow_software = false;
         if (!options.deviceName.empty()) params.device_name = options.deviceName.c_str();
         vk = pl_vulkan_create(log, &params);
-        if (!vk) { caps.reason = lastError().empty() ? "No suitable Vulkan device" : lastError(); initialiseFailure() = caps.reason; return; }
+        if (!vk) {
+            caps.reason = lastError().empty() ? "No suitable Vulkan device" : lastError();
+            if (options.deviceName.empty()) initialiseFailure() = caps.reason;
+            releaseDevice();
+            return;
+        }
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(vk->phys_device, &properties);
         caps.device = properties.deviceName; caps.vendorId = properties.vendorID; caps.deviceId = properties.deviceID; caps.apiVersion = properties.apiVersion;
         caps.maxTextureSize = vk->gpu->limits.max_tex_2d_dim;
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
-        if (!fmt || !vk->gpu->glsl.compute) { caps.reason = "Vulkan device lacks float32 compute images"; initialiseFailure() = caps.reason; return; }
+        if (!fmt || !vk->gpu->glsl.compute) {
+            caps.reason = "Vulkan device lacks float32 compute images";
+            if (options.deviceName.empty()) initialiseFailure() = caps.reason;
+            releaseDevice();
+            return;
+        }
         dispatch = pl_dispatch_create(log, vk->gpu);
         caps.vulkan = dispatch != nullptr;
-        if (!caps.vulkan) caps.reason = "Cannot create Vulkan shader dispatcher";
+        if (!caps.vulkan) { caps.reason = "Cannot create Vulkan shader dispatcher"; releaseDevice(); }
     }
     std::shared_ptr<Lut> texture(const char *name, const float *data, unsigned w, unsigned h, unsigned d, int channels, OCIO::Interpolation interpolation) {
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, channels == 1 ? 1 : 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -355,6 +365,16 @@ struct Context::State {
         const auto fmt = pl_find_fmt(vk->gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
         const std::string header = detail::chainHeader(), body = detail::chainBody(stages);
         const ChainUniforms uniforms(stages);
+        // Never partially overwrite an aliased input/output buffer across multiple
+        // bands: if a later band fails or cancels, the caller needs intact input.
+        const bool aliasedMultiBand = into && bandRows < input.height && [&]() {
+            const auto *inStart = reinterpret_cast<const char *>(input.pixels);
+            const auto *inEnd = inStart + size_t(input.height - 1) * input.rowBytes + rowBytes;
+            const auto *outStart = reinterpret_cast<const char *>(into);
+            const auto *outEnd = outStart + size_t(input.height - 1) * intoRowBytes + rowBytes;
+            return outStart < inEnd && inStart < outEnd;
+        }();
+        if (aliasedMultiBand) throw std::runtime_error("Multi-band GPU pass cannot overwrite aliased input in place");
         Image output;
         if (!into) output = Image(input.width, input.height);
         for (int y0 = 0; y0 < input.height; y0 += bandRows) {
@@ -617,7 +637,8 @@ Result Context::tryRun(ImageView image, const Pipeline &pipeline, const std::ato
     return state_->run(image, pipeline.state_->operations, Preference::Automatic, cancel, false);
 }
 Result Context::tryRunInto(ImageView image, float *output, size_t rowBytes, const Pipeline &pipeline, const std::atomic_bool *cancel) {
-    if (!output || rowBytes < size_t(image.width) * 16 || !allChain(pipeline.state_->operations)) return {};
+    if (!image.valid() || !output || rowBytes < size_t(image.width) * 16 || rowBytes % 16 != 0
+        || rowBytes > SIZE_MAX / size_t(image.height) || !allChain(pipeline.state_->operations)) return {};
     std::unique_lock lock(state_->mutex, std::try_to_lock);
     if (!lock.owns_lock()) return {};
     return state_->run(image, pipeline.state_->operations, Preference::Automatic, cancel, false, output, rowBytes);

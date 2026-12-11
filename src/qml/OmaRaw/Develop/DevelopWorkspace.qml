@@ -207,7 +207,7 @@ Item {
                                 tabs: [qsTr("Soft Proof")]
                                 helpSection: "print"
                                 trailing: [
-                                    Toggle { anchors.verticalCenter: parent.verticalCenter; checked: engine.proofOn; text: qsTr("Soft proof"); tip: qsTr("Shows the picture as the chosen printer or paper profile would render it."); enabled: engine.proofProfile !== ""; onClicked: engine.proofOn = !engine.proofOn }
+                                    Toggle { anchors.verticalCenter: parent.verticalCenter; checkable: false; checked: engine.proofOn; text: qsTr("Soft proof"); tip: qsTr("Shows the picture as the chosen printer or paper profile would render it."); enabled: engine.proofProfile !== ""; onClicked: engine.proofOn = !engine.proofOn }
                                 ]
                             }
                             Column {
@@ -240,7 +240,7 @@ Item {
                                 Column {
                                     visible: engine.proofProfile !== ""
                                     x: Theme.s3; width: parent.width - Theme.s3 * 2
-                                    Toggle { label: qsTr("Gamut warning (magenta)"); tip: qsTr("Paints magenta over colours the profile cannot reproduce."); checked: engine.proofGamutWarning; onClicked: engine.proofGamutWarning = !engine.proofGamutWarning }
+                                    Toggle { label: qsTr("Gamut warning (magenta)"); tip: qsTr("Paints magenta over colours the profile cannot reproduce."); checkable: false; checked: engine.proofGamutWarning; onClicked: engine.proofGamutWarning = !engine.proofGamutWarning }
                                 }
                             }
                         }

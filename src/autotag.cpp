@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdio>
 #include <sys/resource.h>
+#include <unistd.h>
+#include <cstdio>
 
 namespace {
 struct Subject { const char *key; const char *label; const char *group; };
@@ -142,7 +144,17 @@ int AutoTags::workerMain() {
     cv::setNumThreads(2);
     cv::dnn::Net net;
     QFile input, output;
-    if (!input.open(stdin, QIODevice::ReadOnly) || !output.open(stdout, QIODevice::WriteOnly)) return 1;
+    // Isolate fd 1 so native libraries (OpenCV, Qt, LibRaw) cannot corrupt JSON-line replies.
+    const int protocolFd = ::dup(STDOUT_FILENO);
+    if (protocolFd >= 0) {
+        ::dup2(STDERR_FILENO, STDOUT_FILENO);
+    }
+    if (!input.open(stdin, QIODevice::ReadOnly)
+        || !(protocolFd >= 0 ? output.open(protocolFd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)
+                             : output.open(stdout, QIODevice::WriteOnly))) {
+        if (protocolFd >= 0 && !output.isOpen()) ::close(protocolFd);
+        return 1;
+    }
     for (;;) {
         const QByteArray line = input.readLine(65537);
         if (line.isEmpty()) break;
@@ -235,6 +247,7 @@ AutoTagWorker::AutoTagWorker(QObject *parent) : QObject(parent) {
         if (m_active) fail(tr("Auto-tag worker failed: %1").arg(m_process.errorString()));
     });
     connect(&m_process, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+        if (m_active) receive();
         if (m_active) fail(tr("Auto-tag worker stopped unexpectedly. Retry the scan."));
     });
 }

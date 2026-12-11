@@ -7,6 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static GPContext *g_ctx = NULL;
 static CameraAbilitiesList *g_abilities = NULL;
@@ -16,6 +23,9 @@ static CameraWidget *g_config = NULL;
 static CameraAbilities g_cap;
 static char g_model[128], g_summary[4096], g_error[512];
 static int g_open = 0;
+typedef struct { CameraWidget *w; const char *section; } leaf_t;
+static leaf_t g_leaves[512];
+static int g_leaf_count = 0;
 
 static void set_error(const char *what, int rc) {
     if (rc) snprintf(g_error, sizeof g_error, "%s: %s", what, gp_result_as_string(rc));
@@ -39,7 +49,14 @@ int oma_gp_init(void) {
     if (rc >= GP_OK) rc = gp_abilities_list_load(g_abilities, g_ctx);
     if (rc >= GP_OK) rc = gp_port_info_list_new(&g_ports);
     if (rc >= GP_OK) rc = gp_port_info_list_load(g_ports);
-    if (rc < GP_OK) { set_error("libgphoto2 init", rc); return -1; }
+    if (rc < GP_OK) {
+        char saved[sizeof g_error];
+        set_error("libgphoto2 init", rc);
+        snprintf(saved, sizeof saved, "%s", g_error);
+        oma_gp_cleanup();
+        snprintf(g_error, sizeof g_error, "%s", saved);
+        return -1;
+    }
     return 0;
 }
 
@@ -53,12 +70,15 @@ void oma_gp_cleanup(void) {
 int oma_gp_detect(char (*models)[128], char (*ports)[64], int max) {
     if (!g_ctx && oma_gp_init()) return -1;
     // Ports change when a camera is plugged in after we started.
-    gp_port_info_list_free(g_ports);
-    gp_port_info_list_new(&g_ports);
-    gp_port_info_list_load(g_ports);
+    if (g_ports) { gp_port_info_list_free(g_ports); g_ports = NULL; }
+    int rc = gp_port_info_list_new(&g_ports);
+    if (rc < GP_OK || !g_ports) { g_ports = NULL; set_error("port list", rc); return -1; }
+    rc = gp_port_info_list_load(g_ports);
+    if (rc < GP_OK) { gp_port_info_list_free(g_ports); g_ports = NULL; set_error("load ports", rc); return -1; }
     CameraList *list = NULL;
-    gp_list_new(&list);
-    const int rc = gp_abilities_list_detect(g_abilities, g_ports, list, g_ctx);
+    rc = gp_list_new(&list);
+    if (rc < GP_OK || !list) { set_error("camera list", rc); return -1; }
+    rc = gp_abilities_list_detect(g_abilities, g_ports, list, g_ctx);
     if (rc < GP_OK) { gp_list_free(list); set_error("detect", rc); return -1; }
     int n = 0;
     const int count = gp_list_count(list);
@@ -84,13 +104,17 @@ int oma_gp_open(const char *model, const char *port) {
     if (rc < GP_OK) { set_error("gp_camera_new", rc); return -1; }
     const int m = gp_abilities_list_lookup_model(g_abilities, model);
     if (m < GP_OK) { set_error("unknown camera model", m); oma_gp_close(); return -1; }
-    gp_abilities_list_get_abilities(g_abilities, m, &g_cap);
-    gp_camera_set_abilities(g_cam, g_cap);
-    const int p = gp_port_info_list_lookup_path(g_ports, port);
+    rc = gp_abilities_list_get_abilities(g_abilities, m, &g_cap);
+    if (rc < GP_OK) { set_error("camera abilities", rc); oma_gp_close(); return -1; }
+    rc = gp_camera_set_abilities(g_cam, g_cap);
+    if (rc < GP_OK) { set_error("set abilities", rc); oma_gp_close(); return -1; }
+    const int p = g_ports ? gp_port_info_list_lookup_path(g_ports, port) : GP_ERROR_UNKNOWN_PORT;
     if (p < GP_OK) { set_error("port not found", p); oma_gp_close(); return -1; }
     GPPortInfo info;
-    gp_port_info_list_get_info(g_ports, p, &info);
-    gp_camera_set_port_info(g_cam, info);
+    rc = gp_port_info_list_get_info(g_ports, p, &info);
+    if (rc < GP_OK) { set_error("port info", rc); oma_gp_close(); return -1; }
+    rc = gp_camera_set_port_info(g_cam, info);
+    if (rc < GP_OK) { set_error("set port info", rc); oma_gp_close(); return -1; }
     rc = gp_camera_init(g_cam, g_ctx);
     if (rc < GP_OK) {
         // The usual culprit is a desktop automounter holding the device.
@@ -107,6 +131,7 @@ int oma_gp_open(const char *model, const char *port) {
 }
 
 void oma_gp_close(void) {
+    g_leaf_count = 0;
     if (g_config) { gp_widget_free(g_config); g_config = NULL; }
     if (g_cam) { if (g_open) gp_camera_exit(g_cam, g_ctx); gp_camera_unref(g_cam); g_cam = NULL; }
     g_open = 0;
@@ -123,19 +148,16 @@ int oma_gp_can_config(void) { return g_open && (g_cap.operations & GP_OPERATION_
 // ── configuration ───────────────────────────────────────────────────────
 static int reload_config(void) {
     if (!g_open) { set_error("no camera open", 0); return -1; }
+    g_leaf_count = 0;
     if (g_config) { gp_widget_free(g_config); g_config = NULL; }
     const int rc = gp_camera_get_config(g_cam, &g_config, g_ctx);
     if (rc < GP_OK) { g_config = NULL; set_error("read configuration", rc); return -1; }
     return 0;
 }
 
-typedef struct { CameraWidget *w; const char *section; } leaf_t;
-static leaf_t g_leaves[512];
-static int g_leaf_count = 0;
-
 static void collect(CameraWidget *w, const char *section) {
-    CameraWidgetType t;
-    gp_widget_get_type(w, &t);
+    CameraWidgetType t = GP_WIDGET_WINDOW;
+    if (gp_widget_get_type(w, &t) < GP_OK) return;
     if (t == GP_WIDGET_WINDOW || t == GP_WIDGET_SECTION) {
         const char *label = NULL;
         gp_widget_get_label(w, &label);
@@ -157,9 +179,9 @@ int oma_gp_property_count(void) {
 }
 
 static int widget_value(CameraWidget *w, char *value, int len) {
-    CameraWidgetType t;
-    gp_widget_get_type(w, &t);
+    CameraWidgetType t = GP_WIDGET_WINDOW;
     value[0] = 0;
+    if (gp_widget_get_type(w, &t) < GP_OK) return 4;
     switch (t) {
     case GP_WIDGET_RADIO: case GP_WIDGET_MENU: case GP_WIDGET_TEXT: {
         const char *s = NULL;
@@ -223,8 +245,8 @@ int oma_gp_property_range(const char *name, float *lo, float *hi, float *step) {
 int oma_gp_set_property(const char *name, const char *value) {
     CameraWidget *w = find_widget(name);
     if (!w) { set_error("no such property", 0); return -1; }
-    CameraWidgetType t;
-    gp_widget_get_type(w, &t);
+    CameraWidgetType t = GP_WIDGET_WINDOW;
+    if (gp_widget_get_type(w, &t) < GP_OK) { set_error("property type", 0); return -1; }
     int rc;
     switch (t) {
     case GP_WIDGET_RADIO: case GP_WIDGET_MENU: case GP_WIDGET_TEXT: rc = gp_widget_set_value(w, value); break;
@@ -274,18 +296,23 @@ static int download(const CameraFilePath *cp, const char *dest_dir, const char *
 // After a shot, more files may follow (RAW+JPEG): drain events until the
 // camera goes quiet for a moment.
 static int drain(const char *dest_dir, const char *stem, int delete_on_camera, char *paths, int paths_len, int count, int quiet_ms) {
-    int idle = 0;
-    while (idle < quiet_ms) {
+    int64_t last_file = monotonic_ms();
+    const int64_t hard_deadline = last_file + (int64_t)quiet_ms * 10;
+    for (;;) {
+        const int64_t now = monotonic_ms();
+        const int64_t remain = last_file + quiet_ms - now;
+        if (remain <= 0 || now >= hard_deadline) break;
+        const int wait_ms = remain < 200 ? (int)remain : 200;
         CameraEventType ev;
         void *data = NULL;
-        const int rc = gp_camera_wait_for_event(g_cam, 200, &ev, &data, g_ctx);
+        const int rc = gp_camera_wait_for_event(g_cam, wait_ms, &ev, &data, g_ctx);
         if (rc < GP_OK) { free(data); set_error("camera event", rc); return -1; }
         if (ev == GP_EVENT_FILE_ADDED && data) {
             const CameraFilePath *cp = (const CameraFilePath *)data;
             if (download(cp, dest_dir, stem, delete_on_camera, paths, paths_len, count) == 0) ++count;
             else { free(data); return -1; }
-            idle = 0;
-        } else if (ev == GP_EVENT_TIMEOUT) idle += 200;
+            last_file = monotonic_ms();
+        }
         free(data);
     }
     return count;
@@ -308,11 +335,15 @@ int oma_gp_wait_for_files(int ms, const char *dest_dir, const char *stem, int de
     if (!g_open) { set_error("no camera open", 0); return -1; }
     paths[0] = 0;
     g_error[0] = 0;
-    int waited = 0, count = 0;
-    while (waited < ms) {
+    const int64_t deadline = monotonic_ms() + ms;
+    int count = 0;
+    for (;;) {
+        const int64_t remain = deadline - monotonic_ms();
+        if (remain <= 0) break;
+        const int wait_ms = remain < 200 ? (int)remain : 200;
         CameraEventType ev;
         void *data = NULL;
-        const int rc = gp_camera_wait_for_event(g_cam, 200, &ev, &data, g_ctx);
+        const int rc = gp_camera_wait_for_event(g_cam, wait_ms, &ev, &data, g_ctx);
         if (rc < GP_OK) { free(data); set_error("wait", rc); return -1; }
         if (ev == GP_EVENT_FILE_ADDED && data) {
             if (download((const CameraFilePath *)data, dest_dir, stem, delete_on_camera, paths, paths_len, count) == 0) ++count;
@@ -321,7 +352,6 @@ int oma_gp_wait_for_files(int ms, const char *dest_dir, const char *stem, int de
             return drain(dest_dir, stem, delete_on_camera, paths, paths_len, count, 1200);
         }
         free(data);
-        waited += 200;
     }
     return count;
 }
@@ -335,7 +365,8 @@ int oma_gp_preview(uint8_t **jpeg, size_t *len) {
     if (rc < GP_OK) { gp_file_unref(file); set_error("live view", rc); return -1; }
     const char *data = NULL;
     unsigned long size = 0;
-    gp_file_get_data_and_size(file, &data, &size);
+    const int drc = gp_file_get_data_and_size(file, &data, &size);
+    if (drc < GP_OK || !data || !size) { gp_file_unref(file); set_error("read live view", drc < GP_OK ? drc : 0); return -1; }
     *jpeg = malloc(size);
     if (!*jpeg) { gp_file_unref(file); set_error("out of memory", 0); return -1; }
     memcpy(*jpeg, data, size);

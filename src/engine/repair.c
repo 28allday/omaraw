@@ -66,7 +66,7 @@ static void read_chain(repair_data *d, const char *key) {
   g_free(folder);
 }
 void init_pipe(dt_iop_module_t *self,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece) { piece->data=calloc(1,sizeof(repair_data)); }
-void cleanup_pipe(dt_iop_module_t *self,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece) { clear(piece->data); free(piece->data); piece->data=NULL; }
+void cleanup_pipe(dt_iop_module_t *self,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece) { if(piece->data) clear(piece->data); free(piece->data); piece->data=NULL; }
 void commit_params(dt_iop_module_t *self,dt_iop_params_t *params,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece) {
   repair_data *d=piece->data; const dt_iop_omarawrepair_params_t *p=(const void*)params;
   if(d->patches && !strncmp(d->file,p->file,64)) return;
@@ -84,7 +84,7 @@ static void capture(dt_iop_module_t *self,dt_dev_pixelpipe_iop_t *piece,const fl
   memcpy(h.parent,d->file,64);
   const dt_iop_order_iccprofile_info_t *work=dt_ioppr_get_pipe_current_profile_info(self,piece->pipe);
   const dt_iop_order_iccprofile_info_t *rgb=dt_ioppr_add_profile_info_to_list(self->dev,DT_COLORSPACE_LIN_REC709,"",DT_INTENT_RELATIVE_COLORIMETRIC);
-  if(roi->x || roi->y || roi->scale!=1.f || !work || !rgb || !isfinite(work->matrix_in[0][0])) {
+  if(roi->x || roi->y || roi->width!=piece->buf_in.width || roi->height!=piece->buf_in.height || roi->scale!=1.f || !work || !rgb || !isfinite(work->matrix_in[0][0])) {
     g_strlcpy(d->error,"Cannot prepare a linear full-resolution AI source",sizeof d->error); return;
   }
   for(int r=0;r<3;r++) for(int c=0;c<3;c++) for(int k=0;k<3;k++) h.matrix[r*3+c]+=rgb->matrix_out[r][k]*work->matrix_in[k][c];
@@ -99,7 +99,7 @@ void process(dt_iop_module_t *self,dt_dev_pixelpipe_iop_t *piece,const void *inp
              const dt_iop_roi_t *roi_in,const dt_iop_roi_t *roi_out) {
   repair_data *d=piece->data; float *out=output;
   memcpy(out,input,(size_t)roi_out->width*roi_out->height*16);
-  if(d->error[0]) { piece->pipe->shutdown=TRUE; return; }
+  if(d->error[0]) { dt_atomic_set_int(&piece->pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NODES); return; }
   // Oldest first. Overlap replaces only the new mask; disjoint repairs remain.
   for(int i=d->patches?(int)d->patches->len-1:-1;i>=0;i--) {
     const repair_patch *p=&g_array_index(d->patches,repair_patch,i); const repair_header *h=p->head;

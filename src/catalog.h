@@ -147,6 +147,7 @@ public:
     bool setFlag(const QVector<int> &ids, int flag);
     bool setLabel(const QVector<int> &ids, const QString &label);
     bool setSidecarSeen(const QVector<int> &ids, qint64 mtime);
+    bool updateFileStats(const QString &path, qint64 size, qint64 mtime);
     bool removeAssets(const QVector<int> &ids); // catalog only, never the disk
 
     // Batch metadata over many rows.

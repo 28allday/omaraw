@@ -473,12 +473,15 @@ bool parse(const QByteArray &bytes, Dcp &out, QString &error) {
         error = QStringLiteral("has no tone curve of its own; only profiles with one are supported");
         return false;
     }
+    float prevX = -1.f;
     for (int i = 0; i < tone.size(); ++i) {
-        if (!std::isfinite(tone[i]) || tone[i] < 0 || tone[i] > 1 || (i % 2 == 0 && i && tone[i] <= tone[i - 2])) {
+        const float v = float(tone[i]);
+        if (!std::isfinite(tone[i]) || !std::isfinite(v) || v < 0.f || v > 1.f || (i % 2 == 0 && i && v <= prevX)) {
             error = QStringLiteral("damaged tone curve");
             return false;
         }
-        out.tone << float(tone[i]);
+        if (i % 2 == 0) prevX = v;
+        out.tone << v;
     }
     const M3 forward = forwardCorrection(r);
     for (int i = 0; i < 9; ++i) out.toForward[i] = forward[i / 3][i % 3];
@@ -561,11 +564,12 @@ bool setFinish(Dcp &dcp, const QVariantList &rows) {
     const auto pairs = [](const QVariantMap &c) {
         const QVariantList xs = c.value(QStringLiteral("xs")).toList(), ys = c.value(QStringLiteral("ys")).toList();
         QVector<float> out;
-        double last = -1;
+        float last = -1.f;
         for (int i = 0; i < std::min(xs.size(), ys.size()); ++i) {
-            const double x = xs[i].toDouble(), y = ys[i].toDouble();
-            if (!std::isfinite(x) || !std::isfinite(y) || x <= last || x < 0 || x > 1) return QVector<float>();
-            out << float(x) << float(std::clamp(y, 0.0, 1.0));
+            const double xd = xs[i].toDouble(), yd = ys[i].toDouble();
+            const float x = float(xd), y = float(std::clamp(yd, 0.0, 1.0));
+            if (!std::isfinite(xd) || !std::isfinite(yd) || !std::isfinite(x) || x <= last || x < 0.f || x > 1.f) return QVector<float>();
+            out << x << y;
             last = x;
         }
         return out.size() >= 4 ? out : QVector<float>();

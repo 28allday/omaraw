@@ -17,9 +17,12 @@ inline bool decodeJxl(const uint8_t *bytes, size_t length, uint32_t width,
                       bool floating, std::vector<uint8_t> &result)
 {
   result.clear();
+  const uint64_t sampleBytes = floating ? 4ULL : 2ULL;
+  constexpr uint64_t maxBytes = 512ULL * 1024 * 1024;
   if(!bytes || !length || !width || !height || (channels!=1 && channels!=3)
      || bits<8 || bits>16 || (floating && bits!=16)
-     || uint64_t(width)*height*channels*(floating ? 4 : 2)>512ULL*1024*1024) return false;
+     || uint64_t(width) > maxBytes / (uint64_t(channels) * sampleBytes) / uint64_t(height)) return false;
+  const size_t expectedBytes = size_t(uint64_t(width) * height * channels * sampleBytes);
   std::unique_ptr<JxlDecoder, decltype(&JxlDecoderDestroy)> decoder(JxlDecoderCreate(nullptr), JxlDecoderDestroy);
   if(!decoder) return false;
   auto *d=decoder.get();
@@ -43,7 +46,7 @@ inline bool decodeJxl(const uint8_t *bytes, size_t length, uint32_t width,
     } else if(status==JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
       size_t size=0;
       if(!infoSeen || bufferSet || JxlDecoderImageOutBufferSize(d,&format,&size)!=JXL_DEC_SUCCESS
-         || size!=size_t(width)*height*channels*(floating ? 4 : 2)) return false;
+         || size!=expectedBytes) return false;
       result.resize(size);
       if(JxlDecoderSetImageOutBuffer(d,&format,result.data(),size)!=JXL_DEC_SUCCESS) return false;
       if(!floating) {
@@ -62,6 +65,7 @@ inline bool decodeJxl(const uint8_t *bytes, size_t length, uint32_t width,
 // Index in the stored, field-grouped axis, including non-divisible dimensions.
 inline uint32_t interleavedIndex(uint32_t coordinate, uint32_t length, uint32_t factor)
 {
+  if(!factor) return coordinate;
   const uint32_t field=coordinate%factor;
   return field*(length/factor)+std::min(field,length%factor)+coordinate/factor;
 }

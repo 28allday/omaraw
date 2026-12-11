@@ -16,7 +16,7 @@ Column {
     // Delegates persist across a read-back (see StableList); a slider being
     // dragged must not be rebuilt under the pointer. Locals key by priority,
     // shapes and ranges by position.
-    StableList { id: localList; source: root.locals; key: l => l.priority }
+    StableList { id: localList; source: root.locals; key: l => engine.imageId + ":" + l.priority }
     // The Develop workspace, for paint mode. Null in isolation.
     property var develop: null
     signal revealRequested(Item target)
@@ -317,9 +317,9 @@ Column {
                     }
                     CheckField {
                         objectName: "luminosityInvert"; x: Theme.s3
-                        text: qsTr("Invert"); checked: item.lumaRange.inverse === true
+                        text: qsTr("Invert"); checkable: false; checked: item.lumaRange.inverse === true
                         tip: qsTr("Select every tone except this range.")
-                        onClicked: item.setLuminosity(item.lumaFrom, item.lumaTo, item.lumaSoftness, checked)
+                        onClicked: item.setLuminosity(item.lumaFrom, item.lumaTo, item.lumaSoftness, !(item.lumaRange.inverse === true))
                     }
                 }
                 AccordionHeader {
@@ -418,6 +418,7 @@ Column {
                                 }
                                 Toggle {
                                     anchors.verticalCenter: parent.verticalCenter
+                                    checkable: false
                                     checked: rangeItem.live.active
                                     text: qsTr("Range")
                                     tip: qsTr("Limits the local to a band of this channel, on top of the shapes.")

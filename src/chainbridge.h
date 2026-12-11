@@ -45,6 +45,7 @@ int oma_chain_stage(const oma_chain_stage_t *stages, int count,
                     const float *input, float *output, int width, int height,
                     double cpu_ms, int (*cancelled)(void *), void *request);
 // Attempts (GPU asked), offers (native reference received), served (GPU output supplied).
+void oma_chain_cancel(void);
 void oma_chain_stats(unsigned long long *attempts, unsigned long long *offers, unsigned long long *served);
 #ifdef __cplusplus
 }

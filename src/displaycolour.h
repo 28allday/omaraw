@@ -46,6 +46,7 @@ private:
     QPointer<QWindow> m_window;
     QString m_key, m_screenName, m_profile, m_status;
     int m_mode = 0, m_generation = 0;
+    bool m_dbusConnected = false;
     std::atomic<int> m_revision{0};
     mutable QMutex m_mutex;
     QByteArray m_icc;

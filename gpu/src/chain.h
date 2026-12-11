@@ -403,7 +403,8 @@ vec4 gamut_mapping(vec4 input_, float compression, bool clip_) {
     if (compression != 0.0 && Delta < 0.0 && fract(compression) != 0.0) { uvY.x = D50u; uvY.y = D50v; }
     else {
         float correction = compression == 0.0 ? 0.0
-                         : Delta >= 0.0 ? pow(Delta, compression)
+                         : Delta > 0.0 ? pow(Delta, compression)
+                         : Delta == 0.0 ? 0.0
                          : (mod(compression, 2.0) == 1.0 ? -pow(-Delta, compression) : pow(-Delta, compression));
         float tx = correction*dx + uvY.x, ty = correction*dy + uvY.y;
         uvY.x = uvY.x > D50u ? max(tx, D50u) : min(tx, D50u);
@@ -438,8 +439,11 @@ void downscale(inout vec4 v, float s) { bool valid = s > NORM_MIN && !isnan(s); 
 void upscale(inout vec4 v, float s) { bool valid = s > NORM_MIN && !isnan(s); v *= valid ? (s + NORM_MIN) : NORM_MIN; }
 float loglogistic(float value, float magnitude, float paper_exp, float film_fog, float film_power, float paper_power) {
     float clamped = max(value, 0.0);
-    float film = pow(film_fog + clamped, film_power);
-    float paper = magnitude*pow(film/(paper_exp + film), paper_power);
+    float base = film_fog + clamped;
+    float film = base > 0.0 ? pow(base, film_power) : 0.0;
+    float denom = paper_exp + film;
+    float ratio = denom > 0.0 ? film / denom : 0.0;
+    float paper = ratio > 0.0 ? magnitude * pow(ratio, paper_power) : 0.0;
     return isnan(paper) ? magnitude : paper;
 }
 vec4 desaturate_negative(vec4 i) {

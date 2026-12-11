@@ -5,6 +5,7 @@ Item {
     id: root
     objectName: "aiSelectionOverlay"
     visible: engine.ai.mode !== ""
+    property rect viewport: Qt.rect(0, 0, width, height)
     readonly property bool brushing: engine.ai.mode !== "" && engine.ai.brushMode
     Image { anchors.fill: parent; source: engine.ai.result; visible: source !== "" && engine.ai.showResult; fillMode: Image.Stretch; cache: false }
     Image { anchors.fill: parent; source: engine.ai.overlay; visible: engine.ai.result === "" || !engine.ai.showResult; fillMode: Image.Stretch; cache: false }
@@ -25,19 +26,29 @@ Item {
     }
     Canvas {
         id: brushPreview
-        anchors.fill: parent
+        x: Math.floor(Math.max(0, root.viewport.x))
+        y: Math.floor(Math.max(0, root.viewport.y))
+        width: Math.max(0, Math.ceil(Math.min(root.width, root.viewport.x + root.viewport.width)) - x)
+        height: Math.max(0, Math.ceil(Math.min(root.height, root.viewport.y + root.viewport.height)) - y)
+        visible: root.brushing && pointer.stroke.length > 0 && width > 0 && height > 0
+        onXChanged: requestPaint()
+        onYChanged: requestPaint()
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        onVisibleChanged: requestPaint()
         onPaint: {
             const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
+            ctx.reset()
             const points = pointer.stroke
             if (!root.brushing || points.length === 0) return
+            ctx.translate(-x, -y)
             ctx.strokeStyle = pointer.erasing ? "#bbed6565"
                 : engine.ai.mode === "mask" && engine.ai.objectBrush ? "#8845cf84" : "#8846bef5"
-            ctx.lineWidth = 2 * engine.ai.brushSize * Math.max(width, height)
+            ctx.lineWidth = 2 * engine.ai.brushSize * Math.max(root.width, root.height)
             ctx.lineCap = "round"; ctx.lineJoin = "round"
-            ctx.beginPath(); ctx.moveTo(points[0][0] * width, points[0][1] * height)
-            for (let i = 1; i < points.length; ++i) ctx.lineTo(points[i][0] * width, points[i][1] * height)
-            ctx.lineTo(points[points.length - 1][0] * width + .01, points[points.length - 1][1] * height)
+            ctx.beginPath(); ctx.moveTo(points[0][0] * root.width, points[0][1] * root.height)
+            for (let i = 1; i < points.length; ++i) ctx.lineTo(points[i][0] * root.width, points[i][1] * root.height)
+            ctx.lineTo(points[points.length - 1][0] * root.width + .01, points[points.length - 1][1] * root.height)
             ctx.stroke()
         }
     }

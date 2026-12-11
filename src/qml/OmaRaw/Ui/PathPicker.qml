@@ -22,6 +22,7 @@ ModalPanel {
     property var nameFilters: []
     property int filterIndex: 0
     property string defaultSuffix: ""
+    property bool allowReplace: true
     property bool imagePreview: false
     readonly property bool showImagePreview: imagePreview && fileMode === PathPicker.OpenFile
     property string pendingSelection: ""
@@ -67,6 +68,11 @@ ModalPanel {
         if (path) currentFolder = backend.fileUrl(path.toString())
         open()
     }
+    function openForFile(path) {
+        currentFolder = ""
+        selectedFile = path ? backend.fileUrl(path.toString()) : ""
+        open()
+    }
     function accept() {
         if (!ready) return
         if (folderMode) {
@@ -79,7 +85,10 @@ ModalPanel {
             if (name === "." || name === ".." || /[\/\\]/.test(name)) { error = qsTr("Enter a file name without path separators."); return }
             const info = backend.pickerFile(folderInfo.path + "/" + name, true, defaultSuffix)
             if (info.error) { error = info.error; return }
-            if (info.exists) { pendingSave = info; replaceDialog.open(); return }
+            if (info.exists) {
+                if (!allowReplace) { error = qsTr("That file already exists. Choose a new filename."); return }
+                pendingSave = info; replaceDialog.open(); return
+            }
             selectedFile = info.url; selectedFiles = [info.url]
         } else {
             const files = []

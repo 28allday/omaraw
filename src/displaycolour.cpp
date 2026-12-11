@@ -15,6 +15,8 @@
 #include <QSettings>
 #include <QUrl>
 #include <lcms2.h>
+#include <deque>
+#include <memory>
 
 namespace {
 QDBusMessage call(const QString &path, const QString &interface, const QString &method, const QVariantList &arguments = {}) {
@@ -43,8 +45,11 @@ void DisplayColour::setWindow(QWindow *window) {
         connect(window, &QWindow::screenChanged, this, [this] { refresh(); emit windowScaleChanged(); });
     }
     // colord emits Changed when a device's active profile changes.
-    QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.ColorManager"), QString(),
-        QStringLiteral("org.freedesktop.ColorManager.Device"), QStringLiteral("Changed"), this, SLOT(refresh()));
+    if (!m_dbusConnected) {
+        m_dbusConnected = true;
+        QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.ColorManager"), QString(),
+            QStringLiteral("org.freedesktop.ColorManager.Device"), QStringLiteral("Changed"), this, SLOT(refresh()));
+    }
     refresh();
     emit windowScaleChanged();
 }
@@ -68,10 +73,16 @@ void DisplayColour::setProfile(const QString &pathOrUrl) {
     refresh();
 }
 void DisplayColour::install(const QByteArray &bytes, const QString &status) {
-    { QMutexLocker lock(&m_mutex); m_icc = bytes; }
+    bool iccChanged = false;
+    {
+        QMutexLocker lock(&m_mutex);
+        iccChanged = (m_icc != bytes);
+        m_icc = bytes;
+    }
+    const bool statusChanged = (m_status != status);
     m_status = status;
-    ++m_revision;
-    emit changed();
+    if (iccChanged) ++m_revision;
+    if (iccChanged || statusChanged) emit changed();
 }
 void DisplayColour::applyProfile(const QString &path, const QString &label) {
     QString error;
@@ -123,25 +134,35 @@ void DisplayColour::querySystemProfile(int generation, const QString &name, cons
         QDBusPendingReply<QList<QDBusObjectPath>> reply = *devices;
         devices->deleteLater();
         if (generation != m_generation) return;
-        install({}, tr("sRGB fallback; no matching system monitor profile"));
-        if (reply.isError()) return;
+        if (reply.isError() || reply.value().isEmpty()) {
+            install({}, tr("sRGB fallback; no matching system monitor profile"));
+            return;
+        }
+        auto pending = std::make_shared<int>(reply.value().size());
+        auto found = std::make_shared<bool>(false);
+        auto finishOne = [this, generation, pending, found] {
+            if (--(*pending) == 0 && !*found && generation == m_generation)
+                install({}, tr("sRGB fallback; no matching system monitor profile"));
+        };
         for (const auto &device : reply.value()) {
             auto *props = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(properties(device.path(), QStringLiteral("org.freedesktop.ColorManager.Device")), 2000), this);
             connect(props, &QDBusPendingCallWatcher::finished, this, [=] {
                 QDBusPendingReply<QVariantMap> values = *props;
                 props->deleteLater();
-                if (generation != m_generation || values.isError() || !matchesScreen(values.value(), name, model, serial)) return;
+                if (generation != m_generation || values.isError() || !matchesScreen(values.value(), name, model, serial)) { finishOne(); return; }
+                *found = true;
                 auto *profile = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(call(device.path(),
                     QStringLiteral("org.freedesktop.ColorManager.Device"), QStringLiteral("GetProfileForQualifiers"), {QStringList{QStringLiteral("*")}}), 2000), this);
                 connect(profile, &QDBusPendingCallWatcher::finished, this, [=] {
                     QDBusPendingReply<QDBusObjectPath> selected = *profile;
                     profile->deleteLater();
-                    if (generation != m_generation || selected.isError()) return;
+                    if (generation != m_generation || selected.isError()) { install({}, tr("sRGB fallback; no matching system monitor profile")); return; }
                     auto *details = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(properties(selected.value().path(), QStringLiteral("org.freedesktop.ColorManager.Profile")), 2000), this);
                     connect(details, &QDBusPendingCallWatcher::finished, this, [=] {
                         QDBusPendingReply<QVariantMap> info = *details;
                         details->deleteLater();
                         if (generation == m_generation && !info.isError()) applyProfile(info.value().value(QStringLiteral("Filename")).toString(), tr("System monitor profile"));
+                        else if (generation == m_generation) install({}, tr("sRGB fallback; no matching system monitor profile"));
                     });
                 });
             });
@@ -154,20 +175,46 @@ QImage DisplayColour::transform(const QImage &image, const QByteArray &icc) {
     // A tagged imported photograph is first interpreted in its own space.
     const QByteArray sourceIcc = image.colorSpace().isValid() ? image.colorSpace().iccProfile() : QByteArray();
     if (icc.isEmpty() && sourceIcc.isEmpty()) return image;
-    cmsHPROFILE source = sourceIcc.isEmpty() ? cmsCreate_sRGBProfile() : cmsOpenProfileFromMem(sourceIcc.constData(), sourceIcc.size());
-    cmsHPROFILE target = icc.isEmpty() ? cmsCreate_sRGBProfile() : cmsOpenProfileFromMem(icc.constData(), icc.size());
-    cmsHTRANSFORM conversion = source && target ? cmsCreateTransform(source, TYPE_RGBA_FLT, target, TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC,
-        cmsFLAGS_BLACKPOINTCOMPENSATION | cmsFLAGS_COPY_ALPHA) : nullptr;
+    struct CachedTransform {
+        QByteArray key;
+        cmsHTRANSFORM handle = nullptr;
+        QColorSpace targetSpace;
+        ~CachedTransform() { if (handle) cmsDeleteTransform(handle); }
+        CachedTransform() = default;
+        CachedTransform(const CachedTransform &) = delete;
+        CachedTransform &operator=(const CachedTransform &) = delete;
+    };
+    thread_local std::deque<std::unique_ptr<CachedTransform>> cache;
+    const QByteArray key = QCryptographicHash::hash(sourceIcc, QCryptographicHash::Sha256)
+        + QCryptographicHash::hash(icc, QCryptographicHash::Sha256);
+    CachedTransform *entry = nullptr;
+    for (auto &item : cache) {
+        if (item->key == key) { entry = item.get(); break; }
+    }
+    if (!entry) {
+        cmsHPROFILE source = sourceIcc.isEmpty() ? cmsCreate_sRGBProfile() : cmsOpenProfileFromMem(sourceIcc.constData(), sourceIcc.size());
+        cmsHPROFILE target = icc.isEmpty() ? cmsCreate_sRGBProfile() : cmsOpenProfileFromMem(icc.constData(), icc.size());
+        cmsHTRANSFORM conversion = source && target ? cmsCreateTransform(source, TYPE_RGBA_FLT, target, TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC,
+            cmsFLAGS_BLACKPOINTCOMPENSATION | cmsFLAGS_COPY_ALPHA) : nullptr;
+        if (source) cmsCloseProfile(source);
+        if (target) cmsCloseProfile(target);
+        if (conversion) {
+            auto created = std::make_unique<CachedTransform>();
+            created->key = key;
+            created->handle = conversion;
+            created->targetSpace = icc.isEmpty() ? QColorSpace(QColorSpace::SRgb) : QColorSpace::fromIccProfile(icc);
+            if (cache.size() >= 8) cache.pop_front();
+            entry = created.get();
+            cache.push_back(std::move(created));
+        }
+    }
     QImage result = image;
-    if (conversion) {
+    if (entry && entry->handle) {
         const QImage input = image.convertToFormat(QImage::Format_RGBA32FPx4);
         result = QImage(input.size(), QImage::Format_RGBA32FPx4);
-        for (int y = 0; y < input.height(); ++y) cmsDoTransform(conversion, input.constScanLine(y), result.scanLine(y), input.width());
-        cmsDeleteTransform(conversion);
-        result.setColorSpace(icc.isEmpty() ? QColorSpace(QColorSpace::SRgb) : QColorSpace::fromIccProfile(icc));
+        for (int y = 0; y < input.height(); ++y) cmsDoTransform(entry->handle, input.constScanLine(y), result.scanLine(y), input.width());
+        result.setColorSpace(entry->targetSpace);
     }
-    if (source) cmsCloseProfile(source);
-    if (target) cmsCloseProfile(target);
     return result.convertToFormat(QImage::Format_ARGB32);
 }
 QImage DisplayColour::convert(const QImage &image) const {

@@ -34,8 +34,12 @@ XYZ_TO_SRGB = np.array([[3.2404542, -1.5371385, -.4985314],
                         [.0556434, -.2040259, 1.0572252]], np.float32)
 
 
+_PROTOCOL_OUT = sys.stdout
+
+
 def emit(**message):
-    print(json.dumps(message), flush=True)
+    _PROTOCOL_OUT.write(json.dumps(message) + "\n")
+    _PROTOCOL_OUT.flush()
 
 
 class ModelError(ValueError):
@@ -450,15 +454,18 @@ def rational(values, signed=False):
 def write_dng(path, sensor, strips, request):
     def tag(code, dtype, count, value):
         return code, dtype, count, value, False
+    def ascii_text(value):
+        return str(value or "").encode("ascii", "replace").decode("ascii")
+    original_name = Path(request["image"]).name.encode("utf-8") + b"\x00"
     tags = [tag(50706, "B", 4, (1, 4, 0, 0)), tag(50707, "B", 4, (1, 4, 0, 0)),
-            tag(50708, "s", 0, (request.get("make", "") + " " + request.get("model", "")).strip() or "OmaRAW linear camera"),
-            tag(271, "s", 0, request.get("make", "")), tag(272, "s", 0, request.get("model", "")),
+            tag(50708, "s", 0, ascii_text((request.get("make", "") + " " + request.get("model", "")).strip()) or "OmaRAW linear camera"),
+            tag(271, "s", 0, ascii_text(request.get("make", ""))), tag(272, "s", 0, ascii_text(request.get("model", ""))),
             tag(274, "H", 1, sensor.orientation), tag(50714, "2I", 1, (0, 1)),
             tag(50717, "I", 1, 1), tag(50718, "2I", 2, (1, 1, 1, 1)),
             tag(50719, "I", 2, (0, 0)), tag(50720, "I", 2, (sensor.w, sensor.h)),
             tag(50721, "2i", 9, rational(sensor.output_matrix, True)),
             tag(50728, "2I", 3, rational(sensor.neutral)), tag(50778, "H", 1, 21),
-            tag(50827, "s", 0, Path(request["image"]).name)]
+            tag(50827, "B", len(original_name), original_name)]
     tags = [t for t in tags if t[0] not in sensor.calibration_tags] + list(sensor.calibration_tags.values())
     if sensor.highlight_bias is not None:
         # Camera maker-note tone modes affect the editor's exposure stage.
@@ -574,6 +581,11 @@ def process(home, request):
 
 
 if __name__ == "__main__":
+    # Isolate fd 1 so native libraries (ONNX Runtime, LibRaw, Vulkan) cannot corrupt JSON-line replies.
+    _protocol_fd = os.dup(1)
+    os.dup2(2, 1)
+    _PROTOCOL_OUT = os.fdopen(_protocol_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", required=True)
     parser.add_argument("--request", required=True)

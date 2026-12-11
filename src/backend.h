@@ -121,6 +121,7 @@ public:
     // Default catalog location, or $OMARAW_CATALOG.
     static QString defaultCatalogPath();
     bool openCatalog(const QString &path);
+    const Catalog &catalog() const { return m_catalog; }
     // GUI sessions resume per catalogue; headless jobs leave that state alone.
     void setRememberBrowsing(bool on) { m_rememberBrowsing = on; }
     // The engine, for variants (engine versions) and snapshot previews.
@@ -723,6 +724,8 @@ private:
     QThread *m_watchScan = nullptr;          // the walk that decides whether a folder has settled
     std::atomic<bool> m_watchScanCancel{false};
     bool m_watchImporting = false;
+    QList<QPointer<QThread>> m_bgThreads;
+    std::shared_ptr<std::atomic<bool>> m_pathListingCancel;
     void refreshWatches();
     void importWatched();      // for the import about to start
     mutable QMutex m_snapMutex;

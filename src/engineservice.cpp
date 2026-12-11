@@ -353,6 +353,7 @@ public:
 #endif
     }
     std::atomic<int> *generation = nullptr;
+    bool capturingErrors = false;
     // Reduced-quality fitted previews, owned by the service and read here.
     const std::atomic_bool *reducedPreviews = nullptr;
     const std::atomic_bool *exportFullResolution = nullptr;
@@ -540,6 +541,8 @@ public slots:
                     // replace the live controls. Reject partial restoration.
                     const auto errors = connect(this, &EngineWorker::failed, this,
                         [&error](const QString &message) { if (error.isEmpty()) error = message; }, Qt::DirectConnection);
+                    const bool prevCapture = capturingErrors; capturingErrors = true;
+                    const auto restoreCapture = qScopeGuard([this, prevCapture] { capturingErrors = prevCapture; });
                     setParams(snapshotImage, values);
                     disconnect(errors);
                     snapshotSourceImage = imgid; snapshotId = id;
@@ -596,6 +599,8 @@ public slots:
             }
             const auto errors = connect(this, &EngineWorker::failed, this,
                 [&error](const QString &message) { if (error.isEmpty()) error = message; }, Qt::DirectConnection);
+            const bool prevCapture = capturingErrors; capturingErrors = true;
+            const auto restoreCapture = qScopeGuard([this, prevCapture] { capturingErrors = prevCapture; });
             if (error.isEmpty()) setParams(id, values);
             disconnect(errors);
             if (error.isEmpty() && crop.value("found").toBool()) {
@@ -629,6 +634,8 @@ public slots:
         }
         const auto errors = connect(this, &EngineWorker::failed, this,
             [&error](const QString &message) { if (error.isEmpty()) error = message; }, Qt::DirectConnection);
+        const bool prevCapture = capturingErrors; capturingErrors = true;
+        const auto restoreCapture = qScopeGuard([this, prevCapture] { capturingErrors = prevCapture; });
         for (int i = 0; i < 2 && error.isEmpty(); ++i) {
             const QString path = directory + (i ? "/after.dng" : "/before.dng");
             if (!Metadata::copyDenoiseMetadata(source, path, &error)) break;
@@ -2594,6 +2601,8 @@ public slots:
         };
         QString error;   // a value the engine refused is a failure, not "applied"
         const auto errors = connect(this, &EngineWorker::failed, this, [&error](const QString &m) { if (error.isEmpty()) error = m; }, Qt::DirectConnection);
+        const bool prevCapture = capturingErrors; capturingErrors = true;
+        const auto restoreCapture = qScopeGuard([this, prevCapture] { capturingErrors = prevCapture; });
         setParams(id, withToneMapperRules(values, isOn, nullptr));
         disconnect(errors);
         float *buf = nullptr; int rw = 0, rh = 0;
@@ -2677,6 +2686,8 @@ public slots:
         const double next = figures ? fromFigure(how, toFigure(how, cur, lo, def, hi) + delta, lo, def, hi) : qBound(lo, cur + delta, hi);
         QString error;
         const auto errors = connect(this, &EngineWorker::failed, this, [&error](const QString &m) { if (error.isEmpty()) error = m; }, Qt::DirectConnection);
+        const bool prevCapture = capturingErrors; capturingErrors = true;
+        const auto restoreCapture = qScopeGuard([this, prevCapture] { capturingErrors = prevCapture; });
         if (op == "bloom" && field == "strength" && next <= 0) setEnabled(id, op, false);
         else setParam(id, op, field, next);
         disconnect(errors);
@@ -2742,11 +2753,12 @@ public slots:
 #endif
     }
     void exportFile(const QString &src, int variant, const QString &stem, const QString &format, int maxW, int maxH, int quality, int bpp, int meta,
-                    const QVariantMap &finishing, const QVariantMap &describe, const QVariantMap &colour) {
+                    const QVariantMap &finishing, const QVariantMap &describe, const QVariantMap &colour,
+                    const QString &folder, const QVariantMap &options) {
 #ifdef OMARAW_ENGINE
         applyExportResolution();
         const int id = oma_engine_open_version(src.toLocal8Bit().constData(), variant);
-        if (id < 0) { emit fileExported(src, stem, false, QString::fromUtf8(oma_engine_error())); return; }
+        if (id < 0) { emit fileExported(src, stem, false, QString::fromUtf8(oma_engine_error()), QString()); return; }
         char out[4096] = {0};
         const QByteArray icc = colour.value(QStringLiteral("icc")).toByteArray();
         const QByteArray description = QJsonDocument(QJsonObject::fromVariantMap(describe)).toJson(QJsonDocument::Compact);
@@ -2790,10 +2802,30 @@ public slots:
                 && !Metadata::stampExport(QString::fromLocal8Bit(out), QStringLiteral("OmaRAW ") + QStringLiteral(OMARAW_VERSION), !history, Metadata::describeFromMap(describe), meta))
                 note += (note.isEmpty() ? QString() : QStringLiteral("; ")) + tr("Image exported, but metadata could not be written");
         }
-        emit fileExported(src, QString::fromLocal8Bit(out), rc == 0, rc ? (psdError.isEmpty() ? QString::fromUtf8(oma_engine_error()) : psdError) : note);
+        QString copiedOriginal;
+        if (rc == 0 && (options.value(QStringLiteral("copyOriginal")).toBool() || options.value(QStringLiteral("copySidecar")).toBool())) {
+            // The source beside its export, never over anything that is there.
+            auto place = [](const QString &from, const QString &destFolder, const QString &name = QString()) {
+                if (!QFile::exists(from)) return QString();
+                const QFileInfo fi(name.isEmpty() ? from : name);
+                QString to = destFolder + QLatin1Char('/') + fi.fileName();
+                for (int n = 2; QFile::exists(to) && n < 1000; ++n) to = destFolder + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral("-%1").arg(n) + (fi.suffix().isEmpty() ? QString() : QLatin1Char('.') + fi.suffix());
+                return QFile::copy(from, to) ? to : QString();
+            };
+            if (options.value(QStringLiteral("copyOriginal")).toBool()) {
+                copiedOriginal = place(OfflineStore::instance().resolve(src), folder, src);
+                if (copiedOriginal.isEmpty()) note = tr("exported; the original could not be copied");
+            }
+            if (options.value(QStringLiteral("copySidecar")).toBool()) {
+                // Named after the copy beside it, when there is one (it may be "-2").
+                if (!copiedOriginal.isEmpty()) { for (const auto &sc : Metadata::sidecarsFollowing(src, copiedOriginal)) if (!QFile::exists(sc.second)) QFile::copy(sc.first, sc.second); }
+                else if (const QString sc = Metadata::existingSidecar(src); !sc.isEmpty()) place(sc, folder);
+            }
+        }
+        emit fileExported(src, QString::fromLocal8Bit(out), rc == 0, rc ? (psdError.isEmpty() ? QString::fromUtf8(oma_engine_error()) : psdError) : note, copiedOriginal);
 #else
-        Q_UNUSED(variant) Q_UNUSED(format) Q_UNUSED(maxW) Q_UNUSED(maxH) Q_UNUSED(quality) Q_UNUSED(bpp) Q_UNUSED(meta) Q_UNUSED(finishing) Q_UNUSED(describe) Q_UNUSED(colour)
-        emit fileExported(src, stem, false, QStringLiteral("no engine"));
+        Q_UNUSED(variant) Q_UNUSED(format) Q_UNUSED(maxW) Q_UNUSED(maxH) Q_UNUSED(quality) Q_UNUSED(bpp) Q_UNUSED(meta) Q_UNUSED(finishing) Q_UNUSED(describe) Q_UNUSED(colour) Q_UNUSED(folder) Q_UNUSED(options)
+        emit fileExported(src, stem, false, QStringLiteral("no engine"), QString());
 #endif
     }
     void probeFormats() {
@@ -2881,7 +2913,7 @@ signals:
     void dropped(); // a superseded or failed scheduled preview completed
     void renderFailed(int imgid, int gen); // a failed main preview, not a superseded request
     void exportDone(const QString &path, bool ok, const QString &error);
-    void fileExported(const QString &src, const QString &out, bool ok, const QString &error);
+    void fileExported(const QString &src, const QString &out, bool ok, const QString &error, const QString &copiedOriginal);
     void formats(const QStringList &have);
     void applied(const QString &path, int variant, bool ok, const QString &error, const QImage &render, int flags);
     void exactHistoryReplaced(const QString &path, int variant);
@@ -2907,31 +2939,39 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
             if(path==m_path && variant==m_variant) {m_dirty=true;refresh();requestRender();}
         }
         emit imageMatchReady(ticket,action,result,error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::aiMaskAccepted, this, [this](int imgid, bool ok, const QString &error) {
         if (imgid == m_imgid) emit aiMaskAccepted(ok, error);
     });
     connect(m_worker,&EngineWorker::aiRepairSourceReady,this,[this](int ticket,const QString &path,const QString &error) {
         --m_fileOperations; emit aiRepairSourceReady(ticket,path,error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker,&EngineWorker::aiRepairReady,this,[this](int ticket,const QString &key,const QImage &image,const QString &error) {
         --m_fileOperations; emit aiRepairReady(ticket,key,image,error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::aiCopyPrepared, this, [this](int ticket, const QString &error) {
         --m_fileOperations; emit aiCopyPrepared(ticket, error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::aiSourceReady, this, [this](int ticket, const QString &path, const QString &error) {
         --m_fileOperations; emit aiSourceReady(ticket, path, error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::aiRefinementSourceReady, this, [this](int ticket, const QString &path, const QString &error) {
         --m_fileOperations; emit aiRefinementSourceReady(ticket, path, error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::denoiseCopyPrepared, this, [this](const QString &path, const QString &error) {
         --m_fileOperations; emit denoiseCopyPrepared(path, error);
+        QTimer::singleShot(0, this, &EngineService::renderNextDetail);
     });
     connect(m_worker, &EngineWorker::denoisePreviewReady, this,
         [this](int ticket, const QImage &before, const QImage &after, const QString &error) {
             --m_fileOperations; emit denoisePreviewReady(ticket, before, after, error);
+            QTimer::singleShot(0, this, &EngineService::renderNextDetail);
         });
     m_worker->generation = &m_generation;
     m_worker->reducedPreviews = &m_reducedPreviews;
@@ -3355,16 +3395,19 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
             cancelAuto();
         }
     });
-    connect(m_worker, &EngineWorker::failed, this, [this](const QString &e) {
-        setStatus(tr("Engine error: %1").arg(e));
-        emit engineFailed(e);
-    });
+    connect(m_worker, &EngineWorker::failed, m_worker, [this](const QString &e) {
+        if (m_worker->capturingErrors) return;
+        QMetaObject::invokeMethod(this, [this, e] {
+            setStatus(tr("Engine error: %1").arg(e));
+            emit engineFailed(e);
+        }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
     connect(m_worker, &EngineWorker::notice, this, [this](const QString &message) { setStatus(message); });
     connect(m_worker, &EngineWorker::exportDone, this, [this](const QString &path, bool ok, const QString &err) {
         setStatus(ok ? tr("Exported %1").arg(path) : tr("Export failed: %1").arg(err));
         emit exported(path, ok);
     });
-    connect(m_worker, &EngineWorker::fileExported, this, [this](const QString &src, const QString &out, bool ok, const QString &err) {
+    connect(m_worker, &EngineWorker::fileExported, this, [this](const QString &src, const QString &out, bool ok, const QString &err, const QString &copiedOriginal) {
         for (int i = 0; i < m_queue.size(); ++i) {
             QVariantMap row = m_queue[i].toMap();
             if (row.value(QStringLiteral("file")) != src || row.value(QStringLiteral("status")) != QLatin1String("rendering")) continue;
@@ -3372,29 +3415,7 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
             row[QStringLiteral("status")] = ok ? QStringLiteral("done") : QStringLiteral("failed");
             row[QStringLiteral("out")] = out;
             row[QStringLiteral("error")] = err;
-            const QVariantMap options = row.value(QStringLiteral("options")).toMap();
-            const QString folder = row.value(QStringLiteral("folder")).toString();
-            if (ok && (options.value(QStringLiteral("copyOriginal")).toBool() || options.value(QStringLiteral("copySidecar")).toBool())) {
-                // The source beside its export, never over anything that is there.
-                auto place = [](const QString &from, const QString &folder, const QString &name = QString()) {
-                    if (!QFile::exists(from)) return QString();
-                    const QFileInfo fi(name.isEmpty() ? from : name);
-                    QString to = folder + QLatin1Char('/') + fi.fileName();
-                    for (int n = 2; QFile::exists(to) && n < 1000; ++n) to = folder + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral("-%1").arg(n) + (fi.suffix().isEmpty() ? QString() : QLatin1Char('.') + fi.suffix());
-                    return QFile::copy(from, to) ? to : QString();
-                };
-                if (options.value(QStringLiteral("copyOriginal")).toBool()) {
-                    const QString c = place(OfflineStore::instance().resolve(src), folder, src);
-                    if (c.isEmpty()) row[QStringLiteral("error")] = tr("exported; the original could not be copied");
-                    else row[QStringLiteral("original")] = c;
-                }
-                if (options.value(QStringLiteral("copySidecar")).toBool()) {
-                    // Named after the copy beside it, when there is one (it may be "-2").
-                    const QString copied = row.value(QStringLiteral("original")).toString();
-                    if (!copied.isEmpty()) { for (const auto &sc : Metadata::sidecarsFollowing(src, copied)) if (!QFile::exists(sc.second)) QFile::copy(sc.first, sc.second); }
-                    else if (const QString sc = Metadata::existingSidecar(src); !sc.isEmpty()) place(sc, folder);
-                }
-            }
+            if (!copiedOriginal.isEmpty()) row[QStringLiteral("original")] = copiedOriginal;
             m_queue[i] = row;
             break;
         }
@@ -3623,15 +3644,21 @@ void EngineService::pushProof() {
     if (m_originalRequested) requestOriginal();
 }
 
-void EngineService::setProofOn(bool on) { if (on == m_proofOn) return; m_proofOn = on; pushProof(); }
+void EngineService::setProofOn(bool on) {
+    { QMutexLocker l(&m_imageMutex); if (on == m_proofOn) return; m_proofOn = on; }
+    pushProof();
+}
 
 void EngineService::setProofProfile(const QString &pathOrUrl) {
     QString p = pathOrUrl;
     if (p.startsWith(QLatin1String("file:"))) p = QUrl(p).toLocalFile();
-    if (p == m_proofProfile) return;
-    m_proofProfile = p;
+    {
+        QMutexLocker l(&m_imageMutex);
+        if (p == m_proofProfile) return;
+        m_proofProfile = p;
+        if (!p.isEmpty()) m_proofOn = true;
+    }
     m_proofName = Proof::profileName(p);
-    if (!p.isEmpty()) m_proofOn = true;
     pushProof();
 }
 
@@ -3846,7 +3873,7 @@ QImage EngineImageProvider::requestImage(const QString &id, QSize *size, const Q
     if(id.startsWith("_match/")) {
         const QImage img=static_cast<ImageMatchService *>(m_svc->imageMatch())->image(id.section('/',1,1));
         if(size) *size=img.size();
-        return DisplayColour::instance().convert(ColourPipeline::instance().present(img));
+        return DisplayColour::instance().convert(img);
     }
     if (id.startsWith("_denoise/")) {
         const auto img = static_cast<DenoiseService *>(m_svc->denoise())->previewCopy(id.startsWith("_denoise/after/"));
@@ -6213,7 +6240,8 @@ void EngineService::exportNext() {
                                   Q_ARG(int, row.contains(QStringLiteral("maxW")) ? row.value(QStringLiteral("maxW")).toInt() : m_exportEdge),
                                   Q_ARG(int, row.contains(QStringLiteral("maxH")) ? row.value(QStringLiteral("maxH")).toInt() : m_exportEdge),
                                   Q_ARG(int, row.value(QStringLiteral("quality"), m_exportQuality).toInt()), Q_ARG(int, row.value(QStringLiteral("bpp"), m_exportBpp).toInt()), Q_ARG(int, row.value(QStringLiteral("meta"), m_exportMeta).toInt()),
-                                  Q_ARG(QVariantMap, row.value(QStringLiteral("finishing")).toMap()), Q_ARG(QVariantMap, row.value(QStringLiteral("describe")).toMap()), Q_ARG(QVariantMap, row.value(QStringLiteral("colour")).toMap()));
+                                  Q_ARG(QVariantMap, row.value(QStringLiteral("finishing")).toMap()), Q_ARG(QVariantMap, row.value(QStringLiteral("describe")).toMap()), Q_ARG(QVariantMap, row.value(QStringLiteral("colour")).toMap()),
+                                  Q_ARG(QString, row.value(QStringLiteral("folder")).toString()), Q_ARG(QVariantMap, row.value(QStringLiteral("options")).toMap()));
         return;
     }
     const bool was = m_exporting;

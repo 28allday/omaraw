@@ -119,7 +119,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   for(size_t k=0;k<pixels;++k)
   {
     float *v=out+4*k, styled[3];
-    if(!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+    if(!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) { v[3]=in[4*k+3]; continue; }
     if(look==7) oma_cube_pixel(&d->profile.cube,v,styled); else oma_profile_builtin(look,v,styled);
     // Once fully monochrome, increasing Amount strengthens tone/colouring
     // without bringing back inverted chroma from the original photograph.
@@ -135,4 +135,4 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 { piece->data=calloc(1,sizeof(dt_iop_omarawprofile_data_t)); }
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{ oma_creative_clear(&((dt_iop_omarawprofile_data_t *)piece->data)->profile); free(piece->data); piece->data=NULL; }
+{ if(piece->data) oma_creative_clear(&((dt_iop_omarawprofile_data_t *)piece->data)->profile); free(piece->data); piece->data=NULL; }

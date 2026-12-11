@@ -84,6 +84,7 @@ static int source_available(int imgid);
 static int render_preview(int, int, int, int, int, float **, int *, int *);
 static int smart_loader(dt_image_t *, dt_mipmap_buffer_t *, const char *);
 static int geometry_param_set(int imgid, const char *field, float value);
+static void cleanup_lens_cache(void);
 
 static void set_error(const char *fmt, const char *a) {
     snprintf(g_error, sizeof g_error, fmt, a ? a : "");
@@ -192,7 +193,11 @@ int oma_engine_init(const char *prefix, const char *configdir, const char *cache
     const int rc = dt_init(argc, argv, FALSE, TRUE, NULL);
     g_free(datadir);
     g_free(moduledir);
-    if (rc) { set_error("dt_init failed (%s)", "see stderr"); return -1; }
+    if (rc) {
+        for (size_t i = 0; i < G_N_ELEMENTS(g_argv_store); ++i) g_clear_pointer(&g_argv_store[i], g_free);
+        set_error("dt_init failed (%s)", "see stderr");
+        return -1;
+    }
     // Opt-in per-module timings for reproducible Develop profiling.
     if (g_strcmp0(g_getenv("OMARAW_ENGINE_PROFILE"), "1") == 0)
         darktable.unmuted |= DT_DEBUG_PIPE | DT_DEBUG_PERF;
@@ -209,6 +214,7 @@ int oma_engine_init(const char *prefix, const char *configdir, const char *cache
     void (*set_smart)(int (*)(dt_image_t *, dt_mipmap_buffer_t *, const char *)) = dlsym(RTLD_DEFAULT, "dt_omaraw_set_smart_loader");
     if (!set_smart || !set_colour || !set_texture || !g_set_export_xmp || !set_source) {
         dt_cleanup();
+        for (size_t i = 0; i < G_N_ELEMENTS(g_argv_store); ++i) g_clear_pointer(&g_argv_store[i], g_free);
         set_error("The engine needs OmaRAW's OCIO patch; rebuild with bin/package", NULL); return -1;
     }
     set_colour(oma_colour_stage);
@@ -230,14 +236,14 @@ int oma_engine_init(const char *prefix, const char *configdir, const char *cache
     // Deliberately generous: a mixed RAW set measured 951 MiB, so this does
     // not bind on ordinary work, and tighter values cost real time (a 64-MiB
     // ceiling moved first renders from 192 to 268-337 ms). Zero disables it.
-    g_source_budget = (size_t)2048 << 20;
+    __atomic_store_n(&g_source_budget, (size_t)2048 << 20, __ATOMIC_RELAXED);
     g_reduced_previews = g_strcmp0(g_getenv("OMARAW_REDUCED_PREVIEWS"), "1") == 0;
     g_export_full_resolution = g_strcmp0(g_getenv("OMARAW_EXPORT_FULL_RESOLUTION"), "1") == 0;
     const char *budget = g_getenv("OMARAW_SOURCE_CACHE");
     if (budget && *budget) {
         char *end = NULL;
         const gint64 mib = g_ascii_strtoll(budget, &end, 10);
-        if (end != budget && !*end && mib >= 0 && mib <= 65536) g_source_budget = (size_t)mib << 20;
+        if (end != budget && !*end && mib >= 0 && mib <= 65536) __atomic_store_n(&g_source_budget, (size_t)mib << 20, __ATOMIC_RELAXED);
     }
     g_inited = TRUE;
     cleanup_comparisons();
@@ -287,8 +293,8 @@ void oma_engine_set_export_full_resolution(int full) { g_export_full_resolution 
 void oma_engine_set_export_overwrite(int overwrite) { g_export_overwrite = overwrite ? TRUE : FALSE; }
 int oma_engine_export_full_resolution(void) { return g_export_full_resolution ? 1 : 0; }
 
-void oma_engine_set_source_ceiling(size_t bytes) { g_source_budget = bytes; }
-size_t oma_engine_source_ceiling(void) { return g_source_budget; }
+void oma_engine_set_source_ceiling(size_t bytes) { __atomic_store_n(&g_source_budget, bytes, __ATOMIC_RELAXED); }
+size_t oma_engine_source_ceiling(void) { return __atomic_load_n(&g_source_budget, __ATOMIC_RELAXED); }
 
 size_t oma_engine_source_bytes(void) {
     if (!g_inited || !darktable.mipmap_cache) return 0;
@@ -305,6 +311,7 @@ void oma_engine_cleanup(void) {
     clear_overviews(-1);
     g_queue_clear(&g_sources);
     g_clear_pointer(&g_source_versions, g_hash_table_destroy);
+    cleanup_lens_cache();
     if (g_dev_imgid >= 0) dt_dev_cleanup(&g_dev);
     g_dev_imgid = -1;
     dt_cleanup();
@@ -456,7 +463,8 @@ static void note_source(int imgid) {
 // the rest. The current image is always kept, even when it alone is larger
 // than the budget: a photo must be openable whatever its size.
 static void trim_sources(int keep_imgid) {
-    if (!g_source_budget || !darktable.mipmap_cache) return;
+    const size_t budget = __atomic_load_n(&g_source_budget, __ATOMIC_RELAXED);
+    if (!budget || !darktable.mipmap_cache) return;
     size_t kept = 0;
     for (GList *link = g_sources.tail, *previous; link; link = previous) {
         previous = link->prev;
@@ -467,7 +475,7 @@ static void trim_sources(int keep_imgid) {
         // than dropping out of the budget for good; the list itself is
         // bounded below.
         if (!bytes) continue;
-        if (imgid == keep_imgid || kept + bytes <= g_source_budget) {
+        if (imgid == keep_imgid || kept + bytes <= budget) {
             kept += bytes;
             continue;
         }
@@ -637,8 +645,20 @@ int oma_engine_swap_versions(int a, int b) {
     if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
     const int va = oma_engine_image_version(a), vb = oma_engine_image_version(b);
     if (va < 0 || vb < 0) { set_error("no such image", NULL); return -1; }
+    sqlite3 *db = dt_database_get(darktable.db);
+    if (sqlite3_exec(db, "SAVEPOINT omaraw_swap_versions", NULL, NULL, NULL) != SQLITE_OK) {
+        set_error("could not swap versions", NULL); return -1;
+    }
     // Two steps through a spare number: (film_id, filename, version) must stay unique.
-    if (set_version(a, -1) || set_version(b, va) || set_version(a, vb)) { set_error("could not swap versions", NULL); return -1; }
+    if (set_version(a, -1) || set_version(b, va) || set_version(a, vb)
+        || sqlite3_exec(db, "RELEASE omaraw_swap_versions", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK TO omaraw_swap_versions; RELEASE omaraw_swap_versions", NULL, NULL, NULL);
+        dt_image_t *ia = dt_image_cache_get(a, 'w');
+        if (ia) { ia->version = va; dt_image_cache_write_release(ia, DT_IMAGE_CACHE_RELAXED); }
+        dt_image_t *ib = dt_image_cache_get(b, 'w');
+        if (ib) { ib->version = vb; dt_image_cache_write_release(ib, DT_IMAGE_CACHE_RELAXED); }
+        set_error("could not swap versions", NULL); return -1;
+    }
     return 0;
 }
 
@@ -792,21 +812,31 @@ int oma_engine_move_image(const char *old_path, const char *new_path) {
         sqlite3_bind_text(stmt, 2, old_base, -1, SQLITE_TRANSIENT);
         while (sqlite3_step(stmt) == SQLITE_ROW) ids = g_list_prepend(ids, GINT_TO_POINTER(sqlite3_column_int(stmt, 0)));
         sqlite3_finalize(stmt);
-        for (GList *l = ids; l; l = g_list_next(l)) {
+        sqlite3 *db = dt_database_get(darktable.db);
+        if (sqlite3_exec(db, "SAVEPOINT omaraw_move_image", NULL, NULL, NULL) != SQLITE_OK) { rc = -1; }
+        for (GList *l = ids; !rc && l; l = g_list_next(l)) {
             const int imgid = GPOINTER_TO_INT(l->data);
             if (g_dev_imgid == imgid) { dt_dev_cleanup(&g_dev); dt_dev_init(&g_dev, FALSE); g_dev_imgid = -1; }
             sqlite3_stmt *up = NULL;
-            if (sqlite3_prepare_v2(dt_database_get(darktable.db), "UPDATE main.images SET film_id = ?1, filename = ?2 WHERE id = ?3", -1, &up, NULL) != SQLITE_OK) { rc = -1; continue; }
+            if (sqlite3_prepare_v2(db, "UPDATE main.images SET film_id = ?1, filename = ?2 WHERE id = ?3", -1, &up, NULL) != SQLITE_OK) { rc = -1; break; }
             sqlite3_bind_int(up, 1, new_fid);
             sqlite3_bind_text(up, 2, new_base, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int(up, 3, imgid);
             if (sqlite3_step(up) != SQLITE_DONE) rc = -1;
             sqlite3_finalize(up);
-            dt_image_t *img = dt_image_cache_get(imgid, 'w');
-            if (img) {
-                img->film_id = new_fid;
-                g_strlcpy(img->filename, new_base, sizeof img->filename);
-                dt_image_cache_write_release(img, DT_IMAGE_CACHE_RELAXED);
+        }
+        if (!rc && sqlite3_exec(db, "RELEASE omaraw_move_image", NULL, NULL, NULL) != SQLITE_OK) rc = -1;
+        if (rc) {
+            sqlite3_exec(db, "ROLLBACK TO omaraw_move_image; RELEASE omaraw_move_image", NULL, NULL, NULL);
+        } else {
+            for (GList *l = ids; l; l = g_list_next(l)) {
+                const int imgid = GPOINTER_TO_INT(l->data);
+                dt_image_t *img = dt_image_cache_get(imgid, 'w');
+                if (img) {
+                    img->film_id = new_fid;
+                    g_strlcpy(img->filename, new_base, sizeof img->filename);
+                    dt_image_cache_write_release(img, DT_IMAGE_CACHE_RELAXED);
+                }
             }
         }
         g_list_free(ids);
@@ -853,8 +883,8 @@ static int mem_write(dt_imageio_module_data_t *data, const char *filename, const
 }
 
 int oma_engine_render(int imgid, int max_w, int max_h, float **out, int *w, int *h) {
-    if(oma_engine_repair_check(imgid)) return -1;
     if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
+    if(oma_engine_repair_check(imgid)) return -1;
     if (source_available(imgid)) return -1;
     if (!out || !w || !h || max_w <= 0 || max_h <= 0) { set_error("invalid render size", NULL); return -1; }
     *out = NULL; *w = *h = 0;
@@ -916,6 +946,7 @@ void oma_engine_cancel_preview(void) {
         // process startup, closing the race between publication and entry.
         dt_atomic_set_int(&g_preview_pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NODES);
         oma_texture_cancel();
+        oma_chain_cancel();
     }
     g_mutex_unlock(&g_preview_mutex);
 }
@@ -1070,12 +1101,12 @@ static void trim_preview_contexts(oma_preview_cache *keep) {
 }
 void oma_engine_set_memory_budget(size_t working, size_t sources, size_t contexts, size_t overviews) {
     if (!g_inited) return;
-    g_source_budget = sources;
+    __atomic_store_n(&g_source_budget, sources, __ATOMIC_RELAXED);
     // Explicit profiling overrides retain their existing meaning.
     const char *forced = g_getenv("OMARAW_SOURCE_CACHE");
     if (forced && *forced) {
         char *end = NULL; const gint64 mib = g_ascii_strtoll(forced, &end, 10);
-        if (end != forced && !*end && mib >= 0 && mib <= 65536) g_source_budget = (size_t)mib << 20;
+        if (end != forced && !*end && mib >= 0 && mib <= 65536) __atomic_store_n(&g_source_budget, (size_t)mib << 20, __ATOMIC_RELAXED);
     }
     // Share bytes among active views rather than reserving equal slices for
     // five contexts that are rarely all in use. A complete native area can
@@ -1716,7 +1747,7 @@ static int render_preview(int imgid, int original, int uncropped, int max_w, int
         reduced = prepare_preview(imgid, original, uncropped, 1);
         if (reduced && !(reduced->pipe.processed_width >= width && reduced->pipe.processed_height >= height)) reduced = NULL;
     }
-    if (preview_cancelled()) return OMA_ENGINE_CANCELLED;
+    if (preview_cancelled()) { g_free(overview_key); return OMA_ENGINE_CANCELLED; }
     if (reduced) {
         const double reduced_scale = fmin(1.0, scale * reduced->pipe.iscale);
         oma_colour_engine_check(1, NULL, 0);
@@ -1937,7 +1968,7 @@ static int colour_write(dt_imageio_module_data_t *data, const char *filename, co
     }
     float *pixels = (float *)in;
     const int depth = g_output.format->bpp(data);
-    if (!pixels || (depth != 8 && depth != 16 && depth != 32)) {
+    if (!pixels || data->width <= 0 || data->height <= 0 || (size_t)data->width > 268435456 / (size_t)data->height || (depth != 8 && depth != 16 && depth != 32)) {
         set_error("unsupported colour output bit depth", NULL); return 1;
     }
     if (oma_colour_output(pixels, data->width, data->height, g_output.profile,
@@ -2006,6 +2037,7 @@ int oma_engine_export_described(int imgid, const char *path, const char *name, i
                                 int meta_flags, int profile, const void *icc, int icc_size, int intent,
                                 const char *description_json, char *out_path, int out_len) {
     if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
+    if (!path || !*path || !name || !*name) { set_error("invalid export destination or format", NULL); return -1; }
     if (oma_engine_repair_check(imgid)) return -1;
     if (source_available(imgid)) return -1;
     if (oma_engine_using_smart_preview(imgid)) {
@@ -2288,9 +2320,14 @@ int oma_engine_match_set(int imgid, const float *values, int count, int enabled)
     dt_iop_module_t *m = find_module("omarawmatch");
     if (!m || (size_t)m->params_size != (size_t)count * sizeof(float)) { set_error("Image Match needs the updated engine", NULL); return -1; }
     for (int i = 0; i < count; ++i) if (!isfinite(values[i])) return -1;
-    if (!memcmp(m->params, values, count * sizeof(float)) && !!m->enabled == !!enabled) return 0;
+    oma_match_params clamped;
+    memcpy(&clamped, values, sizeof clamped);
+    clamped.exposure = oma_match_clamp(clamped.exposure, -20.f, 20.f);
+    clamped.warmth = oma_match_clamp(clamped.warmth, -10.f, 10.f);
+    clamped.tint = oma_match_clamp(clamped.tint, -10.f, 10.f);
+    if (!memcmp(m->params, &clamped, sizeof clamped) && !!m->enabled == !!enabled) return 0;
     if (oma_engine_begin_edit(imgid)) return -1;
-    memcpy(m->params, values, count * sizeof(float)); m->enabled = !!enabled;
+    memcpy(m->params, &clamped, sizeof clamped); m->enabled = !!enabled;
     oma_add_history_item(&g_dev, m, FALSE, TRUE);
     dt_dev_write_history(&g_dev);
     return 0;
@@ -2353,7 +2390,13 @@ int oma_engine_param_get(int imgid, const char *op, const char *field, oma_param
     info->type = field_type(f);
     switch (info->type) {
     case 0: info->value = *(float *)p; info->min = f->Float.Min; info->max = f->Float.Max; info->def = f->Float.Default; break;
-    case 1: info->value = (float)*(int *)p; info->min = (float)f->Int.Min; info->max = (float)f->Int.Max; info->def = (float)f->Int.Default; break;
+    case 1:
+        if (f->header.type == DT_INTROSPECTION_TYPE_UINT) {
+            info->value = (float)*(unsigned int *)p; info->min = (float)f->UInt.Min; info->max = (float)f->UInt.Max; info->def = (float)f->UInt.Default;
+        } else {
+            info->value = (float)*(int *)p; info->min = (float)f->Int.Min; info->max = (float)f->Int.Max; info->def = (float)f->Int.Default;
+        }
+        break;
     case 2: info->value = *(gboolean *)p ? 1.f : 0.f; info->min = 0; info->max = 1; info->def = 0; break;
     case 3: {
         info->value = (float)*(int *)p; info->def = (float)f->Enum.Default;
@@ -2374,7 +2417,9 @@ int oma_engine_param_get(int imgid, const char *op, const char *field, oma_param
     // defaults; the introspection enum's compile-time default is not enough.
     if (m->default_params && info->type <= 3) {
         const void *d = (char *)m->default_params + ((char *)p - (char *)m->params);
-        info->def = info->type == 0 ? *(const float *)d : (float)*(const int *)d;
+        if (info->type == 0) info->def = *(const float *)d;
+        else if (f->header.type == DT_INTROSPECTION_TYPE_UINT) info->def = (float)*(const unsigned int *)d;
+        else info->def = (float)*(const int *)d;
     }
     return 0;
 }
@@ -2412,12 +2457,17 @@ int oma_engine_begin_edit(int imgid) {
 // within the module's own limits, rounded for whole-number fields.
 static int store_field(dt_introspection_field_t *f, void *p, const char *field, float value) {
     if (!isfinite(value)) { set_error("non-finite value for %s", field); return -1; }
-    if ((field_type(f) == 1 || field_type(f) == 3) && (value < INT_MIN || value >= INT_MAX)) { set_error("value out of range for %s", field); return -1; }
+    if (f->header.type == DT_INTROSPECTION_TYPE_UINT) {
+        if (value < 0.f || value >= (float)UINT_MAX) { set_error("value out of range for %s", field); return -1; }
+        if (f->UInt.Max > f->UInt.Min) value = fmaxf((float)f->UInt.Min, fminf((float)f->UInt.Max, value));
+        *(unsigned int *)p = (unsigned int)(value + 0.5f);
+        return 0;
+    }
+    if ((field_type(f) == 1 || field_type(f) == 3) && (value < (float)INT_MIN || value >= (float)INT_MAX)) { set_error("value out of range for %s", field); return -1; }
     // Within the module's own limits, whoever asks: a hand-edited preset or
     // a scripted value must not store what the module was never built for.
     if (field_type(f) == 0 && f->Float.Max > f->Float.Min) value = fmaxf(f->Float.Min, fminf(f->Float.Max, value));
     if (f->header.type == DT_INTROSPECTION_TYPE_INT && f->Int.Max > f->Int.Min) value = fmaxf((float)f->Int.Min, fminf((float)f->Int.Max, value));
-    if (f->header.type == DT_INTROSPECTION_TYPE_UINT && f->UInt.Max > f->UInt.Min) value = fmaxf((float)f->UInt.Min, fminf((float)f->UInt.Max, value));
     switch (field_type(f)) {
     case 0: *(float *)p = value; break;
     case 1: case 3: *(int *)p = (int)(value + (value >= 0 ? 0.5f : -0.5f)); break;
@@ -2573,7 +2623,7 @@ int oma_engine_curve_sample(int imgid, int channel, float *y, int res) {
     oma_curve_info ci;
     if (oma_engine_curve_get(imgid, channel, &ci)) return -1;
     if (res <= 0 || !y) return -1;
-    if (ci.count < 2) { for (int k = 0; k < res; ++k) y[k] = (float)k / (float)(res - 1); return 0; }
+    if (ci.count < 2) { for (int k = 0; k < res; ++k) y[k] = res > 1 ? (float)k / (float)(res - 1) : 0.f; return 0; }
     float *tangents = interpolate_set(ci.count, ci.x, ci.y, (unsigned)ci.type);
     if (!tangents) { set_error("curve interpolation failed", NULL); return -1; }
     for (int k = 0; k < res; ++k) {
@@ -2715,7 +2765,7 @@ int oma_engine_labcurve_sample(int imgid, int channel, float *y, int res) {
     oma_curve_info ci;
     if (oma_engine_labcurve_get(imgid, channel, &ci)) return -1;
     if (res <= 0 || !y) return -1;
-    if (ci.count < 2) { for (int k = 0; k < res; ++k) y[k] = (float)k / (float)(res - 1); return 0; }
+    if (ci.count < 2) { for (int k = 0; k < res; ++k) y[k] = res > 1 ? (float)k / (float)(res - 1) : 0.f; return 0; }
     float *tangents = interpolate_set(ci.count, ci.x, ci.y, (unsigned)ci.type);
     if (!tangents) { set_error("curve interpolation failed", NULL); return -1; }
     for (int k = 0; k < res; ++k) {
@@ -2833,6 +2883,11 @@ int oma_engine_geometry(int imgid, int operation, int crop_mode, const float *gu
     oma_preview_cache *cache = prepare_preview(imgid, 0, 1, 0);
     dt_dev_pixelpipe_iop_t *piece = geometry_piece(cache);
     if (!piece || piece->buf_in.width < 8 || piece->buf_in.height < 8) return geometry_error(1);
+    // prepare_preview may call source_available() and reload g_dev, invalidating m.
+    if (load(imgid)) return -1;
+    m = find_module("ashift");
+    fn = geometry_function(m);
+    if (!m || !fn || !m->so->get_p) return geometry_error(1);
     const int width = piece->buf_in.width, height = piece->buf_in.height;
     float lines[20] = {0};
     if (operation == 5) {
@@ -2862,14 +2917,19 @@ int oma_engine_geometry(int imgid, int operation, int crop_mode, const float *gu
     // effective transform is neutral in that case.
     if (!m->enabled) {
         const char *fields[] = {"rotation", "lensshift_v", "lensshift_h", "shear", "cl", "ct"};
-        for (int i = 0; i < 6; ++i) *(float *)m->so->get_p(params, fields[i]) = 0;
-        *(float *)m->so->get_p(params, "cr") = *(float *)m->so->get_p(params, "cb") = 1;
+        for (int i = 0; i < 6; ++i) { float *fp = m->so->get_p(params, fields[i]); if (fp) *fp = 0; }
+        float *cr = m->so->get_p(params, "cr"), *cb = m->so->get_p(params, "cb");
+        if (cr) *cr = 1;
+        if (cb) *cb = 1;
     }
     float *buffer = NULL; int rw = 0, rh = 0;
     if (operation >= 1 && operation <= 4) {
         // Geometry-neutral, unrotated analysis image, bounded at 1600 pixels.
         const int rc = render_preview(imgid, 0, 2, 1600, 1600, &buffer, &rw, &rh);
         if (rc) { g_free(params); free(buffer); return rc; }
+        if (load(imgid)) { g_free(params); free(buffer); return -1; }
+        m = find_module("ashift");
+        if (!m) { g_free(params); free(buffer); return geometry_error(1); }
     }
     if (preview_cancelled()) { free(buffer); g_free(params); return OMA_ENGINE_CANCELLED; }
     const int rc = fn(params, width, height, buffer, rw, rh, operation, crop_mode, lines, count);
@@ -2901,11 +2961,17 @@ static int geometry_param_set(int imgid, const char *field, float value) {
     if (!fn) return geometry_error(1);
     oma_preview_cache *cache = prepare_preview(imgid, 0, 0, 0);
     dt_dev_pixelpipe_iop_t *piece = geometry_piece(cache);
-    if (!piece) return geometry_error(1);
+    if (!piece || load(imgid)) return geometry_error(1);
+    m = find_module("ashift");
+    fn = geometry_function(m);
+    if (!m || !fn || !m->so->get_p) return geometry_error(1);
     void *params = g_memdup2(m->params, m->params_size);
-    if (!strcmp(field, "cropmode")) *(int *)m->so->get_p(params, field) = (int)lroundf(value);
-    else *(float *)m->so->get_p(params, field) = value;
-    const int mode = *(int *)m->so->get_p(params, "cropmode");
+    void *pf = m->so->get_p(params, field);
+    int *pmode = m->so->get_p(params, "cropmode");
+    if (!pf || !pmode) { g_free(params); return geometry_error(1); }
+    if (!strcmp(field, "cropmode")) *(int *)pf = (int)lroundf(value);
+    else *(float *)pf = value;
+    const int mode = *pmode;
     const int rc = fn(params, piece->buf_in.width, piece->buf_in.height, NULL, 0, 0, 0, CLAMP(mode, 0, 2), NULL, 0);
     if (!rc) {
         memcpy(m->params, params, m->params_size);
@@ -3033,7 +3099,7 @@ static int illuminant_now(dt_iop_module_t *m, float *x, float *y, float *T, int 
         const dt_dev_chroma_t *chr = &g_dev.chroma;
         const int valid = chr->D65coeffs[0] > 0.0 && chr->D65coeffs[1] > 0.0 && chr->D65coeffs[2] > 0.0;
         const int changed = chr->wb_coeffs[0] > 1.f || chr->wb_coeffs[1] > 1.f || chr->wb_coeffs[2] > 1.f;
-        if (valid && changed) for (int k = 0; k < 4; ++k) custom_wb[k] = (float)(chr->D65coeffs[k] / chr->wb_coeffs[k]);
+        if (valid && changed) for (int k = 0; k < 4; ++k) if (chr->wb_coeffs[k] > 0.f && isfinite(chr->wb_coeffs[k])) custom_wb[k] = (float)(chr->D65coeffs[k] / chr->wb_coeffs[k]);
         if (find_temperature_from_raw_coeffs(&g_dev.image_storage, custom_wb, x, y)) { *T = cct_of(*x, *y); return 0; }
     }
     *T = *t; locus_xy(*t, x, y); *on_locus = 1;
@@ -3067,7 +3133,9 @@ int oma_engine_wb_set(int imgid, float temperature, float tint) {
     dt_introspection_field_t *fi = m->so->get_f("illuminant");
     int *illum = fi ? (int *)m->so->get_p(m->params, "illuminant") : NULL;
     if (!t || !x || !y || !illum) { set_error("colour calibration fields missing", NULL); return -1; }
+    if (!isfinite(temperature) || !isfinite(tint)) { set_error("non-finite white balance", NULL); return -1; }
     temperature = fmaxf(1667.f, fminf(25000.f, temperature));
+    tint = fmaxf(-150.f, fminf(150.f, tint));
     *t = temperature;
     float xl, yl;
     locus_xy(temperature, &xl, &yl);
@@ -3211,12 +3279,14 @@ int oma_engine_render_without(int imgid, const char *op, int max_w, int max_h, f
     if (!m || !m->enabled) return oma_engine_render(imgid, max_w, max_h, out, w, h);
     int end = 0;
     GList *kept = history_keep(&end);
+    const gboolean new_step = g_new_step;
     m->enabled = FALSE;
     oma_add_history_item(&g_dev, m, FALSE, TRUE);
     dt_dev_write_history(&g_dev);
     const int rc = oma_engine_render(imgid, max_w, max_h, out, w, h);
     m->enabled = TRUE;
     history_put_back(kept, end);
+    g_new_step = new_step;
     return rc;
 }
 
@@ -3271,6 +3341,7 @@ int oma_engine_render_input(int imgid, const char *op, int max_w, int max_h, flo
     if (!target) return oma_engine_render(imgid, max_w, max_h, out, w, h);
     int end = 0;
     GList *kept = history_keep(&end);
+    const gboolean new_step = g_new_step;
     GList *off = NULL;
     for (GList *l = g_dev.iop; l; l = g_list_next(l)) {
         dt_iop_module_t *m = (dt_iop_module_t *)l->data;
@@ -3285,6 +3356,7 @@ int oma_engine_render_input(int imgid, const char *op, int max_w, int max_h, flo
     for (GList *l = off; l; l = g_list_next(l)) ((dt_iop_module_t *)l->data)->enabled = TRUE;
     g_list_free(off);
     history_put_back(kept, end);
+    g_new_step = new_step;
     return rc;
 }
 
@@ -3303,6 +3375,7 @@ int oma_engine_measure_capture_radius(int imgid, float *radius) {
     // Keep the exact history (including redo), as render_input does.
     int end = 0;
     GList *kept = history_keep(&end);
+    const gboolean new_step = g_new_step;
     for (GList *l = g_dev.iop; l; l = g_list_next(l)) {
         dt_iop_module_t *m = l->data;
         if (!m->enabled || m->iop_order <= demosaic->iop_order) continue;
@@ -3317,6 +3390,7 @@ int oma_engine_measure_capture_radius(int imgid, float *radius) {
     free(pixels);
     const float measured = dt_omaraw_capture_whole_radius;
     history_put_back(kept, end);
+    g_new_step = new_step;
     if (rc) return rc;
     if (!(measured > 0.f)) { set_error("no capture radius was measured", NULL); return -1; }
     *radius = measured;
@@ -3421,6 +3495,12 @@ static lfDatabase *g_lf = NULL;
 static char **g_lens_names = NULL;
 static int g_lens_count = 0, g_lens_imgid = -1;
 
+static void cleanup_lens_cache(void) {
+    for (int i = 0; i < g_lens_count; ++i) free(g_lens_names[i]);
+    free(g_lens_names); g_lens_names = NULL; g_lens_count = 0; g_lens_imgid = -1;
+    if (g_lf) { lf_db_destroy(g_lf); g_lf = NULL; }
+}
+
 // The same char[] field in the module's DEFAULT params: darktable fills
 // `camera`/`lens` from its own match at load, so "overridden" means
 // "differs from the default", not "non-empty".
@@ -3524,6 +3604,7 @@ int oma_engine_lens_candidate_count(int imgid) {
     int n = 0;
     while (all && all[n]) ++n;
     g_lens_names = calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    if (!g_lens_names) { set_error("out of memory", NULL); return -1; }
     for (int i = 0; i < n; ++i) {
         const lfLens *l = all[i];
         if (!lens_mount_ok(l, cam, mount)) continue;
@@ -3531,7 +3612,9 @@ int oma_engine_lens_candidate_count(int imgid) {
         if (cam && cam->CropFactor > 0 && l->CropFactor > cam->CropFactor * 1.01f) continue;
         const char *model = lf_mlstr_get(l->Model);
         if (!model || !model[0]) continue;
-        g_lens_names[g_lens_count++] = strdup(model);
+        char *copy = strdup(model);
+        if (!copy) continue;
+        g_lens_names[g_lens_count++] = copy;
     }
     qsort(g_lens_names, (size_t)g_lens_count, sizeof(char *), lens_name_cmp);
     // Drop repeats (variants of the same model share a name).
@@ -3659,8 +3742,11 @@ int oma_engine_module_reset(int imgid, const char *op, const char *const *fields
         oma_geometry_fn fn = geometry_function(m);
         oma_preview_cache *cache = prepare_preview(imgid, 0, 0, 0);
         dt_dev_pixelpipe_iop_t *piece = geometry_piece(cache);
-        const int *mode = m->so->get_p(next, "cropmode");
-        if (!fn || !piece || !mode || fn(next, piece->buf_in.width, piece->buf_in.height,
+        if (!piece || load(imgid)) { g_free(next); g_free(baseline); return geometry_error(1); }
+        m = find_module(op);
+        fn = geometry_function(m);
+        const int *mode = m && m->so->get_p ? m->so->get_p(next, "cropmode") : NULL;
+        if (!m || !fn || !mode || fn(next, piece->buf_in.width, piece->buf_in.height,
             NULL, 0, 0, 0, CLAMP(*mode, 0, 2), NULL, 0)) {
             g_free(next); g_free(baseline); return geometry_error(1);
         }
@@ -3943,8 +4029,15 @@ int oma_engine_local_get(int imgid, const char *op, int index, oma_local_info *i
 }
 
 static void fill_shape(dt_masks_form_t *form, int shape, float cx, float cy, float a, float b, float rotation) {
+    if (!form) return;
+    if (!isfinite(cx)) cx = 0.5f;
+    if (!isfinite(cy)) cy = 0.5f;
+    if (!isfinite(a)) a = 0.1f;
+    if (!isfinite(b)) b = 0.05f;
+    if (!isfinite(rotation)) rotation = 0.f;
     if (shape == 1) {
         dt_masks_point_circle_t *c = form->points ? (dt_masks_point_circle_t *)form->points->data : calloc(1, sizeof(dt_masks_point_circle_t));
+        if (!c) return;
         // A border of exactly 0 leaves darktable with no falloff to build and
         // the mask comes out empty — the module then looks switched off. The
         // Feather slider reaches 0, so hold it just above, as for paths.
@@ -3953,6 +4046,7 @@ static void fill_shape(dt_masks_form_t *form, int shape, float cx, float cy, flo
         if (!form->points) form->points = g_list_append(form->points, c);
     } else {
         dt_masks_point_gradient_t *g = form->points ? (dt_masks_point_gradient_t *)form->points->data : calloc(1, sizeof(dt_masks_point_gradient_t));
+        if (!g) return;
         g->anchor[0] = cx; g->anchor[1] = cy; g->rotation = rotation; g->compression = fminf(1.f, fmaxf(0.001f, a));
         g->steepness = 0.f; g->curvature = 0.f; g->state = DT_MASKS_GRADIENT_STATE_SIGMOIDAL;
         if (!form->points) form->points = g_list_append(form->points, g);
@@ -4207,6 +4301,12 @@ static void catmull_to_bezier(float x1, float y1, float x2, float y2, float x3, 
 static void brush_init_ctrl_points(dt_masks_form_t *form) {
     if (g_list_shorter_than(form->points, 2)) return;
     dt_masks_point_brush_t start[2], end[2];
+    memset(start, 0, sizeof start);
+    memset(end, 0, sizeof end);
+    for (int i = 0; i < 2; ++i) {
+        start[i].ctrl1[0] = start[i].ctrl1[1] = start[i].ctrl2[0] = start[i].ctrl2[1] = -1.f;
+        end[i].ctrl1[0] = end[i].ctrl1[1] = end[i].ctrl2[0] = end[i].ctrl2[1] = -1.f;
+    }
     for (GList *l = form->points; l; l = g_list_next(l)) {
         dt_masks_point_brush_t *p3 = (dt_masks_point_brush_t *)l->data;
         GList *prev = g_list_previous(l), *pp = prev ? g_list_previous(prev) : NULL;
@@ -4423,12 +4523,17 @@ int oma_engine_local_add_selection(int imgid, const uint8_t *mask, int width, in
         g_list_free_full(forms, (GDestroyNotify)dt_masks_free_form); g_list_free(signs); return -1;
     }
     dt_iop_module_t *m = find_instance("exposure", priority);
-    dt_masks_form_t *grp = instance_group(m);
+    dt_masks_form_t *grp = m ? instance_group(m) : NULL;
+    if (!m || !grp) {
+        g_list_free_full(forms, (GDestroyNotify)dt_masks_free_form); g_list_free(signs);
+        set_error("could not attach AI selection mask", NULL); return -1;
+    }
     for (GList *l = forms, *s = signs; l; l = l->next, s = s->next) {
         dt_masks_form_t *form = l->data;
         snprintf(form->name, sizeof form->name, "AI selection %u", g_list_length(grp->points) + 1);
-        g_dev.forms = g_list_append(g_dev.forms, form);
         dt_masks_point_group_t *pt = calloc(1, sizeof *pt);
+        if (!pt) { dt_masks_free_form(form); continue; }
+        g_dev.forms = g_list_append(g_dev.forms, form);
         pt->formid = form->formid; pt->parentid = grp->formid; pt->opacity = 1.f;
         pt->state = state_for(GPOINTER_TO_INT(s->data) == '-' ? OMA_MASK_DIFFERENCE : OMA_MASK_UNION, 0, 0);
         grp->points = g_list_append(grp->points, pt);
@@ -4469,12 +4574,17 @@ int oma_engine_shape_set_path(int imgid, const char *op, int priority, int index
 
 int oma_engine_shape_add_brush(int imgid, const char *op, int priority, const float *pts, int n, float size, float hardness, float density) {
     if (load(imgid)) return -1;
-    if (!pts || n < 1) { set_error("a brush stroke needs at least one node", NULL); return -1; }
+    if (!pts || n < 1 || n > 4096 || !isfinite(size) || !isfinite(hardness) || !isfinite(density)) {
+        set_error("invalid brush stroke", NULL); return -1;
+    }
+    for (int i = 0; i < n * 2; ++i) if (!isfinite(pts[i])) { set_error("invalid brush stroke", NULL); return -1; }
     dt_iop_module_t *m = find_instance(op, priority);
     if (!m) { set_error("no such instance of %s", op); return -1; }
     dt_masks_form_t *form = dt_masks_create(DT_MASKS_BRUSH);
+    if (!form) return -1;
     for (int i = 0; i < n; ++i) {
         dt_masks_point_brush_t *p = calloc(1, sizeof(dt_masks_point_brush_t));
+        if (!p) { dt_masks_free_form(form); return -1; }
         p->corner[0] = pts[i * 2]; p->corner[1] = pts[i * 2 + 1];
         p->ctrl1[0] = p->ctrl1[1] = p->ctrl2[0] = p->ctrl2[1] = -1.f;
         p->border[0] = p->border[1] = fmaxf(0.0005f, size);
@@ -4502,6 +4612,9 @@ int oma_engine_shape_brush_points(int imgid, const char *op, int priority, int i
 }
 
 int oma_engine_shape_set(int imgid, const char *op, int priority, int index, float cx, float cy, float a, float b, float rotation, float opacity) {
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(a) || !isfinite(b) || !isfinite(rotation) || !isfinite(opacity)) {
+        set_error("invalid shape parameters", NULL); return -1;
+    }
     if (load(imgid)) return -1;
     dt_iop_module_t *m = find_instance(op, priority);
     if (!m) { set_error("no such instance of %s", op); return -1; }
@@ -4509,6 +4622,7 @@ int oma_engine_shape_set(int imgid, const char *op, int priority, int index, flo
     dt_masks_point_group_t *pt = group_entry(instance_group(m), index, &form);
     if (!pt || !form) { set_error("no such shape", NULL); return -1; }
     if (form->type & DT_MASKS_BRUSH) {
+        if (!form->points) { set_error("brush shape has no points", NULL); return -1; }
         // A stroke moves as a whole: shift every node by the drag, and take
         // `a` as the new node size when it is positive.
         dt_masks_point_brush_t *first = (dt_masks_point_brush_t *)form->points->data;
@@ -4522,6 +4636,7 @@ int oma_engine_shape_set(int imgid, const char *op, int priority, int index, flo
             if (b > 0.f) p->hardness = fminf(1.f, b);
         }
     } else if (form->type & DT_MASKS_PATH) {
+        if (!form->points) { set_error("path shape has no points", NULL); return -1; }
         const dt_masks_point_path_t *first = form->points->data;
         const float dx = cx - first->corner[0], dy = cy - first->corner[1];
         for (GList *l = form->points; l; l = l->next) {
@@ -4837,6 +4952,9 @@ static void rt_fill(rt_form_data *d, int formid, int algorithm, float blur_radiu
 }
 
 int oma_engine_spot_add(int imgid, int algorithm, float cx, float cy, float radius, float border, float sx, float sy) {
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(radius) || !isfinite(border) || !isfinite(sx) || !isfinite(sy)) {
+        set_error("invalid spot parameters", NULL); return -1;
+    }
     if (load(imgid)) return -1;
     dt_iop_module_t *m = retouch_module();
     if (!m || !m->blend_params) { set_error("no retouch module", NULL); return -1; }
@@ -4867,6 +4985,9 @@ int oma_engine_spot_add(int imgid, int algorithm, float cx, float cy, float radi
 }
 
 int oma_engine_spot_set(int imgid, int index, float cx, float cy, float radius, float border, float sx, float sy, float opacity) {
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(radius) || !isfinite(border) || !isfinite(sx) || !isfinite(sy) || !isfinite(opacity)) {
+        set_error("invalid spot parameters", NULL); return -1;
+    }
     if (load(imgid)) return -1;
     dt_iop_module_t *m = retouch_module();
     if (!m) { set_error("no retouch module", NULL); return -1; }
@@ -4875,6 +4996,7 @@ int oma_engine_spot_set(int imgid, int index, float cx, float cy, float radius, 
     if (!pt || !form) { set_error("no such spot", NULL); return -1; }
     if(form->type & DT_MASKS_CIRCLE) fill_shape(form, 1, cx, cy, radius, border, 0.f);
     else if(form->type & (DT_MASKS_BRUSH|DT_MASKS_PATH)) {
+        if (!form->points) { set_error("spot has no points", NULL); return -1; }
         float *first=form->points->data;const float dx=cx-first[0],dy=cy-first[1];
         for(GList *l=form->points;l;l=l->next) {
             // Both mask structures start with corner, ctrl1, ctrl2.
@@ -4990,6 +5112,11 @@ static int range_read(dt_iop_module_t *m, int channel, oma_range_info *info) {
     return 0;
 }
 static int range_write(dt_iop_module_t *m, int channel, int active, int inverse, float p0, float p1, float p2, float p3) {
+    if (!isfinite(p0) || !isfinite(p1) || !isfinite(p2) || !isfinite(p3)) return -1;
+    p0 = fminf(1.f, fmaxf(0.f, p0));
+    p1 = fminf(1.f, fmaxf(0.f, p1));
+    p2 = fminf(1.f, fmaxf(0.f, p2));
+    p3 = fminf(1.f, fmaxf(0.f, p3));
     const int ch = range_channel(m, channel);
     if (ch < 0) return -1;
     dt_develop_blend_params_t *bp = m->blend_params;
@@ -5244,14 +5371,17 @@ int oma_engine_stack_param_set(int imgid, const char *anchor_op, int priority, c
     }
     if (!strcmp(op, "colorbalancergb") && (!strcmp(field, "omaraw_warmth") || !strcmp(field, "omaraw_tint"))) {
         float *h = float_field(member, "midtones_H"), *c = float_field(member, "midtones_C");
-        if (!h || !c) { set_error("local colour controls unavailable", NULL); return -1; }
+        if (!h || !c) { if (created) { dt_dev_module_remove(&g_dev, member); reload(); } set_error("local colour controls unavailable", NULL); return -1; }
         const double angle = (*h - 50.f) * M_PI / 180.0;
         double warmth = *c * cos(angle), tint = -*c * sin(angle);
         if (!strcmp(field, "omaraw_warmth")) warmth = CLAMP(value, -100.f, 100.f) / 1000.;
         else tint = CLAMP(value, -100.f, 100.f) / 1000.;
         *c = hypot(warmth, tint);
         *h = *c < 1e-8f ? 0.f : fmod(atan2(-tint, warmth) * 180. / M_PI + 410., 360.);
-    } else if (set_field(member, field, value) != 0) return -1;
+    } else if (set_field(member, field, value) != 0) {
+        if (created) { dt_dev_module_remove(&g_dev, member); reload(); }
+        return -1;
+    }
     if (created) oma_add_masks_history_item(&g_dev, member, member->enabled, TRUE);
     else oma_add_history_item(&g_dev, member, member->enabled, TRUE);
     dt_dev_write_history(&g_dev);
@@ -5285,7 +5415,13 @@ int oma_engine_param_get_instance(int imgid, const char *op, int priority, const
     info->found = 1; info->enabled = m->enabled; info->type = field_type(f);
     switch (info->type) {
     case 0: info->value = *(float *)p; info->min = f->Float.Min; info->max = f->Float.Max; info->def = f->Float.Default; break;
-    case 1: info->value = (float)*(int *)p; info->min = (float)f->Int.Min; info->max = (float)f->Int.Max; info->def = (float)f->Int.Default; break;
+    case 1:
+        if (f->header.type == DT_INTROSPECTION_TYPE_UINT) {
+            info->value = (float)*(unsigned int *)p; info->min = (float)f->UInt.Min; info->max = (float)f->UInt.Max; info->def = (float)f->UInt.Default;
+        } else {
+            info->value = (float)*(int *)p; info->min = (float)f->Int.Min; info->max = (float)f->Int.Max; info->def = (float)f->Int.Default;
+        }
+        break;
     case 2: info->value = *(gboolean *)p ? 1.f : 0.f; info->max = 1; break;
     case 3: info->value = (float)*(int *)p; break;
     default: break;

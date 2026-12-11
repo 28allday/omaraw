@@ -32,15 +32,26 @@ bool Catalog::open(const QString &path) {
         return false;
     }
     m_path = path;
+    if (!exec(QStringLiteral("PRAGMA busy_timeout=5000"))
+        || !exec(QStringLiteral("PRAGMA foreign_keys=ON"))) {
+        close();
+        return false;
+    }
     const int v = currentVersion();
+    if (v < 0) {
+        m_error = QStringLiteral("Cannot read catalog schema version");
+        close();
+        return false;
+    }
     if (v > schemaVersion()) {
         m_error = QStringLiteral("This catalog needs a newer OmaRAW version (schema %1; supported %2)").arg(v).arg(schemaVersion());
         close();
         return false;
     }
-    exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-    exec(QStringLiteral("PRAGMA foreign_keys=ON"));
-    exec(QStringLiteral("PRAGMA busy_timeout=5000"));
+    if (!exec(QStringLiteral("PRAGMA journal_mode=WAL"))) {
+        close();
+        return false;
+    }
     // An older catalog is copied before the schema moves on, so a migration
     // that goes wrong can never be the only copy of someone's edits.
     if (v > 0 && v < schemaVersion()) {
@@ -64,7 +75,9 @@ bool Catalog::open(const QString &path) {
     // made when missing rather than by a schema step, so a catalog opened here
     // still opens in the builds kept for rollback (they refuse a newer schema
     // but never look at this table).
-    exec(QStringLiteral("CREATE TABLE IF NOT EXISTS auto_pending (asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE)"));
+    if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS auto_pending (asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE)"))) {
+        close(); return false;
+    }
     // Additive table: retained rollback builds can still open the catalog.
     if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS ai_versions ("
             "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -136,7 +149,8 @@ bool Catalog::addAiVersion(int sourceId, int resultId, const QString &operation)
     query.prepare("INSERT INTO ai_versions(asset_id,family,source_id,operation) VALUES(?,?,?,?)");
     query.addBindValue(resultId); query.addBindValue(family); query.addBindValue(sourceId); query.addBindValue(operation);
     if (!query.exec()) return fail();
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 QVariantList Catalog::aiVersions(int assetId) const {
@@ -251,12 +265,13 @@ bool Catalog::exec(const QString &sql) {
 
 int Catalog::currentVersion() const {
     QSqlQuery q(m_db);
-    if (!q.exec(QStringLiteral("PRAGMA user_version")) || !q.next()) return 0;
+    if (!q.exec(QStringLiteral("PRAGMA user_version")) || !q.next()) return -1;
     return q.value(0).toInt();
 }
 
 bool Catalog::migrate() {
     const int v = currentVersion();
+    if (v < 0) return false;
     if (v >= schemaVersion()) return true;
     // A table rebuild (v4) must run with foreign keys off, and that pragma
     // is a no-op inside a transaction; restore it whatever happens.
@@ -461,7 +476,7 @@ bool Catalog::migrate() {
         ok = ok && exec("PRAGMA user_version=22");
     }
     if (!ok) { m_db.rollback(); return false; }
-    if (!m_db.commit()) { m_error = m_db.lastError().text(); return false; }
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
     return true;
 }
 
@@ -749,6 +764,8 @@ bool Catalog::deleteAssetRows(const QVector<int> &ids) {
     QVector<int> stacks;
     while (query.next()) stacks << query.value(0).toInt();
     query.finish();
+    if (!exec(QStringLiteral("UPDATE albums SET cover_id=NULL WHERE cover_id IN (%1)"
+                             " OR cover_id IN (SELECT id FROM assets WHERE variant_of IN (%1))").arg(idList(ids)))) return false;
     if (!exec(QStringLiteral("DELETE FROM assets WHERE id IN (%1)").arg(idList(ids)))) return false;
     for (const int stack : stacks) {
         query.prepare("SELECT id FROM assets WHERE stack_id=? ORDER BY stack_pos,id"); query.addBindValue(stack);
@@ -768,27 +785,30 @@ bool Catalog::deleteAssetRows(const QVector<int> &ids) {
 }
 
 bool Catalog::removeFolder(int id) {
+    if (!m_db.transaction()) { m_error = m_db.lastError().text(); return false; }
     const QString root = folderPath(id);
-    if (root.isEmpty()) { m_error = QStringLiteral("no such folder"); return false; }
+    if (root.isEmpty()) { m_db.rollback(); m_error = QStringLiteral("no such folder"); return false; }
+    const QString prefix = root == QLatin1String("/") ? root : root + QLatin1Char('/');
     // Subfolders by path, as folderTree() nests them; a LIKE pattern would
     // misread '_' and '%' in folder names.
     QVector<int> folders;
     QSqlQuery query(m_db);
-    if (!query.exec(QStringLiteral("SELECT id, path FROM folders"))) { m_error = query.lastError().text(); return false; }
+    if (!query.exec(QStringLiteral("SELECT id, path FROM folders"))) { m_error = query.lastError().text(); m_db.rollback(); return false; }
     while (query.next()) {
         const QString path = query.value(1).toString();
-        if (path == root || path.startsWith(root + QLatin1Char('/'))) folders << query.value(0).toInt();
+        if (path == root || path.startsWith(prefix)) folders << query.value(0).toInt();
     }
     query.finish();
     QVector<int> assets;
-    if (!query.exec(QStringLiteral("SELECT id FROM assets WHERE folder_id IN (%1)").arg(idList(folders)))) {
-        m_error = query.lastError().text(); return false;
+    if (!folders.isEmpty()) {
+        if (!query.exec(QStringLiteral("SELECT id FROM assets WHERE folder_id IN (%1)").arg(idList(folders)))) {
+            m_error = query.lastError().text(); m_db.rollback(); return false;
+        }
+        while (query.next()) assets << query.value(0).toInt();
+        query.finish();
     }
-    while (query.next()) assets << query.value(0).toInt();
-    query.finish();
-    if (!m_db.transaction()) { m_error = m_db.lastError().text(); return false; }
     if (!deleteAssetRows(assets)
-        || !exec(QStringLiteral("DELETE FROM folders WHERE id IN (%1)").arg(idList(folders)))) {
+        || (!folders.isEmpty() && !exec(QStringLiteral("DELETE FROM folders WHERE id IN (%1)").arg(idList(folders))))) {
         m_db.rollback(); return false;
     }
     if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
@@ -852,6 +872,14 @@ bool Catalog::addKeywordRows(const QVector<int> &ids, const QString &kw) {
 bool Catalog::setSidecarSeen(const QVector<int> &ids, qint64 mtime) {
     if (ids.isEmpty()) return true;
     return exec(QStringLiteral("UPDATE assets SET sidecar_seen=%1 WHERE id IN (%2)").arg(mtime).arg(idList(ids)));
+}
+
+bool Catalog::updateFileStats(const QString &path, qint64 size, qint64 mtime) {
+    QSqlQuery q(m_db);
+    q.prepare(QStringLiteral("UPDATE assets SET size=?, mtime=? WHERE path=?"));
+    q.addBindValue(size); q.addBindValue(mtime); q.addBindValue(QDir::cleanPath(path));
+    if (!q.exec()) { m_error = q.lastError().text(); return false; }
+    return true;
 }
 
 bool Catalog::removeKeyword(const QVector<int> &ids, const QString &keyword) {
@@ -968,7 +996,8 @@ bool Catalog::setKeywordSynonyms(int keywordId, const QStringList &synonyms) {
         q.addBindValue(keywordId); q.addBindValue(syn);
         if (!q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return false; }
     }
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 QStringList Catalog::suggestKeywords(const QString &text, int limit) const {
@@ -1056,7 +1085,8 @@ bool Catalog::setAlbumOrder(int albumId, const QVector<int> &assetIds) {
         q.addBindValue(i); q.addBindValue(albumId); q.addBindValue(assetIds[i]);
         if (!q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return false; }
     }
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 bool Catalog::moveInAlbum(int albumId, int assetId, int delta) {
@@ -1349,6 +1379,7 @@ int Catalog::createVariant(int masterId, int version, const QString &name) {
     const AssetRecord m = asset(masterId);
     if (!m.id || version <= 0) return 0;
     const int root = m.variantOf ? m.variantOf : m.id; // a variant of a variant hangs off the master
+    if (!m_db.transaction()) { m_error = m_db.lastError().text(); return 0; }
     QSqlQuery q(m_db);
     q.prepare(QStringLiteral(
         "INSERT INTO assets(folder_id, path, filename, format, is_raw, size, mtime, width, height, orientation,"
@@ -1363,15 +1394,18 @@ int Catalog::createVariant(int masterId, int version, const QString &name) {
     q.addBindValue(root);
     q.addBindValue(name.isNull() ? QStringLiteral("") : name); // a null QString binds NULL
     q.addBindValue(masterId);
-    if (!q.exec()) { m_error = q.lastError().text(); qWarning() << "createVariant:" << m_error; return 0; }
+    if (!q.exec()) { m_error = q.lastError().text(); qWarning() << "createVariant:" << m_error; m_db.rollback(); return 0; }
     const int id = q.lastInsertId().toInt();
-    exec(QStringLiteral("INSERT OR IGNORE INTO asset_keywords(asset_id, keyword_id)"
-                        " SELECT %1, keyword_id FROM asset_keywords WHERE asset_id=%2").arg(id).arg(masterId));
+    if (!exec(QStringLiteral("INSERT OR IGNORE INTO asset_keywords(asset_id, keyword_id)"
+                             " SELECT %1, keyword_id FROM asset_keywords WHERE asset_id=%2").arg(id).arg(masterId))) {
+        m_db.rollback(); return 0;
+    }
     // Virtual copies of an AI result retain its route back to the source.
     q.prepare("INSERT INTO ai_versions(asset_id,family,source_id,operation) "
               "SELECT ?,family,?,'variant' FROM ai_versions WHERE asset_id=?");
     q.addBindValue(id); q.addBindValue(masterId); q.addBindValue(masterId);
-    if (!q.exec()) m_error = q.lastError().text();
+    if (!q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return 0; }
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return 0; }
     return id;
 }
 
@@ -1398,12 +1432,16 @@ bool Catalog::promoteVariant(int id) {
     bool ok = exec(QStringLiteral("UPDATE assets SET variant=-1, variant_of=NULL, variant_name='' WHERE id=%1").arg(id));
     ok = ok && exec(QStringLiteral("UPDATE assets SET variant_of=%1 WHERE variant_of=%2 AND id<>%1").arg(id).arg(m.id));
     QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("UPDATE assets SET variant=?, variant_of=?, variant_name=? WHERE id=?"));
+    q.prepare(QStringLiteral("UPDATE assets SET variant=?, variant_of=?, variant_name=?, edit_rev=edit_rev+1 WHERE id=?"));
     q.addBindValue(v.variant); q.addBindValue(id); q.addBindValue(v.variantName); q.addBindValue(m.id);
-    ok = ok && q.exec();
-    ok = ok && exec(QStringLiteral("UPDATE assets SET variant=0 WHERE id=%1").arg(id));
-    if (!ok) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
-    return m_db.commit();
+    if (ok && !q.exec()) { ok = false; m_error = q.lastError().text(); }
+    ok = ok && exec(QStringLiteral("UPDATE assets SET variant=0, edit_rev=edit_rev+1 WHERE id=%1").arg(id));
+    // Auto-tag rows and scan jobs are keyed on the master ID; move them to the new master.
+    ok = ok && exec(QStringLiteral("UPDATE OR REPLACE asset_auto_tags SET asset_id=%1 WHERE asset_id=%2").arg(id).arg(m.id));
+    ok = ok && exec(QStringLiteral("UPDATE OR REPLACE auto_tag_jobs SET asset_id=%1 WHERE asset_id=%2").arg(id).arg(m.id));
+    if (!ok) { m_db.rollback(); return false; }
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 // ── snapshots ───────────────────────────────────────────────────────────
@@ -1489,14 +1527,14 @@ int Catalog::stackAssets(const QVector<int> &idsIn) {
     QVector<int> ids = assetIds(QStringLiteral("id IN (%1)").arg(idList(QVector<int>(all.begin(), all.end()))), {},
                                 QStringLiteral("captured_at, filename, variant"));
     if (ids.size() < 2) return 0;
+    if (!m_db.transaction()) return 0;
     QSqlQuery q(m_db);
     int stack = 1;
     if (q.exec(QStringLiteral("SELECT COALESCE(MAX(stack_id), 0) + 1 FROM assets")) && q.next()) stack = q.value(0).toInt();
-    if (!m_db.transaction()) return 0;
     for (int i = 0; i < ids.size(); ++i) {
         if (!exec(QStringLiteral("UPDATE assets SET stack_id=%1, stack_pos=%2 WHERE id=%3").arg(stack).arg(i).arg(ids[i]))) { m_db.rollback(); return 0; }
     }
-    if (!m_db.commit()) return 0;
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return 0; }
     return stack;
 }
 
@@ -1539,7 +1577,8 @@ bool Catalog::setStackTop(int id) {
     if (!m_db.transaction()) return false;
     for (int i = 0; i < members.size(); ++i)
         if (!exec(QStringLiteral("UPDATE assets SET stack_pos=%1 WHERE id=%2").arg(i).arg(members[i]))) { m_db.rollback(); return false; }
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 QVector<int> Catalog::stackMembers(int stackId) const {
@@ -1575,23 +1614,27 @@ bool Catalog::relinkFolder(int id, const QString &newAbsPath) {
     if (oldPath.isEmpty() || newPath.isEmpty() || oldPath == newPath) { m_error = QStringLiteral("nothing to relink"); return false; }
     if (folderIdFor(newPath)) { m_error = QStringLiteral("%1 is already in the catalog").arg(newPath); return false; }
     if (!m_db.transaction()) return false;
+    const QString oldPrefix = oldPath == QLatin1String("/") ? oldPath : oldPath + QLatin1Char('/');
+    const QString newBase = newPath == QLatin1String("/") ? QString() : newPath;
     // Exact folder plus everything beneath it, in both tables.
     QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("UPDATE folders SET path = :new || substr(path,length(:old)+1), online=1"
-                             " WHERE path = :old OR substr(path,1,length(:old)+1) = :old || '/'"));
-    q.bindValue(QStringLiteral(":new"), newPath); q.bindValue(QStringLiteral(":old"), oldPath);
+    q.prepare(QStringLiteral("UPDATE folders SET path = CASE WHEN path = :old THEN :newExact ELSE :newBase || substr(path,length(:oldPrefix)) END, online=1"
+                             " WHERE path = :old OR substr(path,1,length(:oldPrefix)) = :oldPrefix"));
+    q.bindValue(QStringLiteral(":newExact"), newPath); q.bindValue(QStringLiteral(":newBase"), newBase);
+    q.bindValue(QStringLiteral(":old"), oldPath); q.bindValue(QStringLiteral(":oldPrefix"), oldPrefix);
     bool ok = q.exec();
     if (!ok) m_error = q.lastError().text();
     QSqlQuery a(m_db);
-    a.prepare(QStringLiteral("UPDATE assets SET path = :new || substr(path,length(:old)+1) WHERE substr(path,1,length(:old)+1) = :old || '/'"));
-    a.bindValue(QStringLiteral(":new"), newPath); a.bindValue(QStringLiteral(":old"), oldPath);
+    a.prepare(QStringLiteral("UPDATE assets SET path = :newBase || substr(path,length(:oldPrefix)) WHERE substr(path,1,length(:oldPrefix)) = :oldPrefix"));
+    a.bindValue(QStringLiteral(":newBase"), newBase); a.bindValue(QStringLiteral(":oldPrefix"), oldPrefix);
     if (ok && !a.exec()) { ok = false; m_error = a.lastError().text(); }
     QSqlQuery n(m_db);
     n.prepare(QStringLiteral("UPDATE folders SET name=? WHERE id=?"));
     n.addBindValue(QFileInfo(newPath).fileName().isEmpty() ? newPath : QFileInfo(newPath).fileName()); n.addBindValue(id);
     if (ok && !n.exec()) { ok = false; m_error = n.lastError().text(); }
     if (!ok) { m_db.rollback(); return false; }
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 bool Catalog::movePath(const QString &oldPath, const QString &newPath) {
@@ -1605,7 +1648,8 @@ bool Catalog::movePath(const QString &oldPath, const QString &newPath) {
     q.addBindValue(to); q.addBindValue(QFileInfo(to).fileName()); q.addBindValue(folder); q.addBindValue(from);
     if (!folder || !q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return false; }
     if (q.numRowsAffected() == 0) { m_error = QStringLiteral("%1 is not in the catalog").arg(from); m_db.rollback(); return false; }
-    return m_db.commit();
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 int Catalog::journalMove(const QString &fromPath, const QString &toPath) {
@@ -1658,17 +1702,35 @@ bool Catalog::renameAlbum(int id, const QString &name) {
 }
 
 bool Catalog::deleteAlbum(int id) {
-    // Children go with it, level by level; album_assets cascade.
-    QVector<int> kids;
-    QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("SELECT id FROM albums WHERE parent_id=?"));
-    q.addBindValue(id);
-    if (q.exec()) while (q.next()) kids << q.value(0).toInt();
-    for (int k : kids) deleteAlbum(k);
-    q.prepare("UPDATE auto_tag_collection_choices SET enabled=0 WHERE tag IN (SELECT tag FROM auto_tag_albums WHERE album_id=?)");
-    q.bindValue(0,id);
-    if (!q.exec()) { m_error=q.lastError().text(); return false; }
-    return exec(QStringLiteral("DELETE FROM albums WHERE id=%1").arg(id));
+    if (!m_db.transaction()) { m_error = m_db.lastError().text(); return false; }
+    QVector<int> order;
+    QSet<int> visited;
+    QVector<int> stack{id};
+    while (!stack.isEmpty()) {
+        const int cur = stack.takeLast();
+        if (visited.contains(cur)) continue;
+        visited.insert(cur);
+        order.append(cur);
+        QSqlQuery q(m_db);
+        q.prepare(QStringLiteral("SELECT id FROM albums WHERE parent_id=?"));
+        q.addBindValue(cur);
+        if (!q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return false; }
+        while (q.next()) {
+            const int kid = q.value(0).toInt();
+            if (!visited.contains(kid)) stack.append(kid);
+        }
+    }
+    // Delete children before parents; album_assets cascade.
+    for (int i = order.size() - 1; i >= 0; --i) {
+        const int cur = order[i];
+        QSqlQuery q(m_db);
+        q.prepare("UPDATE auto_tag_collection_choices SET enabled=0 WHERE tag IN (SELECT tag FROM auto_tag_albums WHERE album_id=?)");
+        q.bindValue(0, cur);
+        if (!q.exec()) { m_error = q.lastError().text(); m_db.rollback(); return false; }
+        if (!exec(QStringLiteral("DELETE FROM albums WHERE id=%1").arg(cur))) { m_db.rollback(); return false; }
+    }
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); m_db.rollback(); return false; }
+    return true;
 }
 
 bool Catalog::setSmartAlbum(int id, const QString &name, const QString &smartRule, const QString &smartJson) {

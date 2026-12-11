@@ -74,7 +74,7 @@ public:
 
     bool running() const { return m_running; }
     void start(const QString &catalogPath, const QString &folder, const ImportOptions &options = ImportOptions());
-    void cancel() { m_cancel = true; }
+    void cancel() { m_cancel = true; m_previewCancel = true; m_previews.clear(); }
     // Counts from the last run, beside imported / skipped.
     int lastCopied() const { return m_copied; }
     int lastDuplicates() const { return m_duplicates; }

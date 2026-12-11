@@ -105,4 +105,24 @@ for group in ("ai", "denoise"):
     shutil.copyfile(home / "scripts/models.json", home / "ready.json")
     (home / "bundled").touch()
     (home / "install.lock").touch()
+
+
+def normalise_permissions(root_dir):
+    for item in [root_dir, *root_dir.rglob("*")]:
+        if item.is_symlink():
+            continue
+        if item.is_dir():
+            item.chmod(0o755)
+        elif item.is_file():
+            executable = False
+            if item.parent.name == "bin" or ".so" in item.name:
+                executable = True
+            else:
+                executable = bool(item.stat().st_mode & 0o111)
+            item.chmod(0o755 if executable else 0o644)
+
+
+for tree in (runtime, notices, base / "ai", base / "denoise"):
+    if tree.exists():
+        normalise_permissions(tree)
 print("All AI models and runtime dependencies staged for offline use.")

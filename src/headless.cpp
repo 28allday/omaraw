@@ -409,6 +409,7 @@ int photoId(Backend &backend, const QJsonValue &ref, QString *error) {
         return id;
     }
     const QString wanted = QFileInfo(ref.toString()).absoluteFilePath();
+    if (const int direct = backend.catalog().idForPath(wanted, 0); direct > 0) return direct;
     showEverything(backend);
     for (int id : backend.model()->ids()) {
         const QVariantMap info = backend.info(id);
@@ -671,7 +672,9 @@ bool resolve(Backend &backend, EngineService &engine, HeadlessCapture &capture, 
         // into an id or an index.
         if ((type.id() == QMetaType::Int || type.id() == QMetaType::UInt) && raw[i].canConvert<double>() && raw[i].typeId() != QMetaType::QString) {
             const double d = raw[i].toDouble();
-            if (d != std::floor(d) || d > 2147483647.0 || d < -2147483648.0) {
+            const double lo = type.id() == QMetaType::UInt ? 0.0 : -2147483648.0;
+            const double hi = type.id() == QMetaType::UInt ? 4294967295.0 : 2147483647.0;
+            if (d != std::floor(d) || d > hi || d < lo) {
                 *error = QStringLiteral("%1: %2 must be a whole number — it takes %3").arg(name, QString::fromLatin1(names.value(i)), QString::fromLatin1(chosen->methodSignature()));
                 return false;
             }
@@ -967,7 +970,7 @@ int doApply(const QCommandLineParser &parser, Backend &backend, EngineService &e
         QObject::disconnect(aiFailedConn); QObject::disconnect(aiSavedConn);
         QObject::disconnect(denoiseFailedConn); QObject::disconnect(denoiseSavedConn);
         QObject::disconnect(matchFailedConn); QObject::disconnect(captureFailedConn); QObject::disconnect(tagFailedConn);
-        if (!settled) { ai->cancel(); denoise->cancel(); match->cancel(); if(tagCall) backend.setAutoTagPaused(true); row.insert(QStringLiteral("ok"), false); row.insert(QStringLiteral("error"), QStringLiteral("did not settle within %1 minutes").arg(timeout / 60000)); results.append(row); ++failed; break; }
+        if (!settled) { ai->cancel(); denoise->cancel(); match->cancel(); if (backend.importing()) backend.cancelImport(); if (engine.exporting()) engine.cancelExport(); if(tagCall) backend.setAutoTagPaused(true); row.insert(QStringLiteral("ok"), false); row.insert(QStringLiteral("error"), QStringLiteral("did not settle within %1 minutes").arg(timeout / 60000)); results.append(row); ++failed; break; }
         if (ok && !refused.isEmpty()) { ok = false; error = refused; }
         if (ok && tagCall && !calls[i].isProperty && result.metaType().id()==QMetaType::Bool && !result.toBool()) {
             ok=false; error=QStringLiteral("%1 was refused: %2").arg(calls[i].name,backend.statusMessage());

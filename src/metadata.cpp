@@ -14,7 +14,13 @@
 #include <QSet>
 #include <QFile>
 #include <QFileInfo>
+#include <QCoreApplication>
+#include <atomic>
 #include <QImageReader>
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <QBuffer>
 #include <QSemaphore>
 #include <QtEndian>
@@ -201,7 +207,7 @@ bool read(const QString &path, AssetRecord &rec) {
             // of integer codes. Read the storage depth from its actual IFD.
             for (const auto &entry : d) {
                 const QString key = QString::fromStdString(entry.key());
-                if (key.endsWith(".SampleFormat") && entry.toInt64() == 3) {
+                if (key.endsWith(".SampleFormat") && entry.count() > 0 && entry.toInt64() == 3) {
                     const auto bits = exifInt(d, (key.left(key.size() - 12) + "BitsPerSample").toLatin1().constData());
                     if (bits == 16 || bits == 24 || bits == 32 || bits == 64) floatingBits = qMax(floatingBits, int(bits));
                 }
@@ -236,6 +242,7 @@ bool read(const QString &path, AssetRecord &rec) {
         readLibRaw(path, rec);
     } else if (rec.width == 0) {
         QImageReader r(path);
+        r.setAutoTransform(true);
         const QSize s = r.size();
         if (s.isValid()) { rec.width = s.width(); rec.height = s.height(); }
         if (rec.bitDepth == 0) rec.bitDepth = 8;
@@ -759,20 +766,44 @@ static bool compose(const Exiv2::XmpData &old, const Sidecar &data, const Sideca
 // rename(2): the new file takes the old one's place in one step, or the old
 // one stays. (QFile::rename refuses an existing target, which would mean
 // deleting first and hoping the rename followed.)
+static QString uniqueTempPath(const QString &base, const QString &suffix) {
+    static std::atomic<unsigned long long> seq{0};
+    return QStringLiteral("%1.%2-%3%4")
+        .arg(base)
+        .arg(QCoreApplication::applicationPid())
+        .arg(++seq)
+        .arg(suffix);
+}
+
 static bool replaceWith(const QString &tmp, const QString &target, QString *error) {
+#ifdef Q_OS_UNIX
+    const int fd = ::open(QFile::encodeName(tmp).constData(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        const int synced = ::fsync(fd);
+        ::close(fd);
+        if (synced != 0) {
+            if (error) *error = QStringLiteral("cannot sync %1: %2").arg(target, QString::fromLocal8Bit(std::strerror(errno)));
+            QFile::remove(tmp);
+            return false;
+        }
+    }
+#endif
     if (::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(target).constData())) {
         if (error) *error = QStringLiteral("cannot rename into %1: %2").arg(target, QString::fromLocal8Bit(std::strerror(errno)));
         QFile::remove(tmp);
         return false;
     }
+#ifdef Q_OS_UNIX
+    const int dfd = ::open(QFile::encodeName(QFileInfo(target).absolutePath()).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+#endif
     return true;
 }
 
 bool writeSidecar(const QString &path, const Sidecar &data, const SidecarEdit *edit, QString *error) {
     registerNamespaces();
     const QString sp = sidecarPath(path);
-    const QString tmp = sp + QStringLiteral(".part");
-    QFile::remove(tmp);
+    const QString tmp = uniqueTempPath(sp, QStringLiteral(".part"));
     // Whatever name it was found under, it is written under this one.
     const QString was = existingSidecar(path);
     bool darktableThere = false;
@@ -808,9 +839,11 @@ bool writeSidecar(const QString &path, const Sidecar &data, const SidecarEdit *e
 bool writeEmbedded(const QString &path, const Sidecar &data, const SidecarEdit *edit, QString *error) {
     registerNamespaces();
     if (!embeddable(path)) { if (error) *error = QStringLiteral("%1 cannot carry its metadata inside").arg(QFileInfo(path).fileName()); return false; }
-    const QString tmp = path + QStringLiteral(".omaraw-part");
-    QFile::remove(tmp);
-    if (!QFile::copy(path, tmp)) { if (error) *error = QStringLiteral("cannot copy %1").arg(QFileInfo(path).fileName()); return false; }
+    // Preserve symlinked originals by staging and renaming onto the resolved target.
+    const QFileInfo fi(path);
+    const QString target = fi.isSymLink() && !fi.canonicalFilePath().isEmpty() ? fi.canonicalFilePath() : path;
+    const QString tmp = uniqueTempPath(target, QStringLiteral(".omaraw-part"));
+    if (!QFile::copy(target, tmp)) { if (error) *error = QStringLiteral("cannot copy %1").arg(QFileInfo(path).fileName()); return false; }
     try {
         auto img = Exiv2::ImageFactory::open(tmp.toStdString());
         if (!img.get()) { if (error) *error = QStringLiteral("cannot open %1").arg(QFileInfo(path).fileName()); QFile::remove(tmp); return false; }
@@ -824,7 +857,7 @@ bool writeEmbedded(const QString &path, const Sidecar &data, const SidecarEdit *
         QFile::remove(tmp);
         return false;
     }
-    return replaceWith(tmp, path, error);
+    return replaceWith(tmp, target, error);
 }
 
 bool writeSidecar(const QString &path, int rating, const QString &label, const QStringList &keywords,
@@ -889,8 +922,8 @@ static void prepareExportMetadata(Exiv2::ExifData &ex, Exiv2::XmpData &x, const 
             || key == "Xmp.Iptc4xmpCore.Location" || key == "Xmp.photoshop.City" || key == "Xmp.photoshop.State" || key == "Xmp.photoshop.Country";
         const bool tag = key == "Xmp.dc.subject" || key == "Xmp.lr.hierarchicalSubject" || key == "Xmp.digiKam.TagsList";
         if ((!location && geo) || ((!keywords || describe.keywordsSpecified) && tag)
-            || (stripHistory && key.startsWith("Xmp.darktable."))
-            || (!exif && (key.startsWith("Xmp.exif.") || key.startsWith("Xmp.exifEX.") || key.startsWith("Xmp.tiff.")))) it = x.erase(it);
+            || (stripHistory && (key.startsWith("Xmp.darktable.") || key.startsWith("Xmp.crs.") || key.startsWith("Xmp.omaraw.")))
+            || (!exif && (key.startsWith("Xmp.exif.") || key.startsWith("Xmp.exifEX.") || key.startsWith("Xmp.tiff.") || key.startsWith("Xmp.aux.")))) it = x.erase(it);
         else ++it;
     }
     ex["Exif.Image.Software"] = software.toStdString();
@@ -920,10 +953,22 @@ static void prepareExportMetadata(Exiv2::ExifData &ex, Exiv2::XmpData &x, const 
         x.add(Exiv2::XmpKey("Xmp.dc.creator"), value.get());
     }
     if (keywords && describe.keywordsSpecified && !describe.keywords.isEmpty()) {
-        auto value = Exiv2::Value::create(Exiv2::xmpBag);
-        for (const auto &keyword : describe.keywords) value->read(keyword.toStdString());
-        x.add(Exiv2::XmpKey("Xmp.dc.subject"), value.get());
-        x.add(Exiv2::XmpKey("Xmp.lr.hierarchicalSubject"), value.get());
+        QStringList flat, paths;
+        for (const QString &keyword : describe.keywords) {
+            const QStringList parts = keyword.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            for (const QString &part : parts) if (!flat.contains(part.trimmed(), Qt::CaseInsensitive)) flat << part.trimmed();
+            if (parts.size() > 1) paths << parts.join(QLatin1Char('|'));
+        }
+        if (!flat.isEmpty()) {
+            auto value = Exiv2::Value::create(Exiv2::xmpBag);
+            for (const auto &keyword : std::as_const(flat)) value->read(keyword.toStdString());
+            x.add(Exiv2::XmpKey("Xmp.dc.subject"), value.get());
+        }
+        if (!paths.isEmpty()) {
+            auto hier = Exiv2::Value::create(Exiv2::xmpBag);
+            for (const auto &path : std::as_const(paths)) hier->read(path.toStdString());
+            x.add(Exiv2::XmpKey("Xmp.lr.hierarchicalSubject"), hier.get());
+        }
     }
 }
 
@@ -1037,8 +1082,9 @@ bool exportPackets(const QByteArray &exif, const QByteArray &xmp, int flags, con
             throw std::runtime_error("Cannot write export XMP metadata");
         *outExif = QByteArray(reinterpret_cast<const char *>(blob.data()), blob.size());
         *outXmp = QByteArray::fromStdString(packet);
-        error->clear(); return true;
-    } catch (const std::exception &e) { *error = QString::fromUtf8(e.what()); return false; }
+        if (error) error->clear();
+        return true;
+    } catch (const std::exception &e) { if (error) *error = QString::fromUtf8(e.what()); return false; }
 }
 
 QString softwareTag(const QString &path) {
@@ -1126,12 +1172,17 @@ QString formatCaptured(const QString &iso, bool withTime) {
 extern "C" int oma_export_metadata(const void *exif, int exif_size, const char *xmp, int flags,
                                     const char *description_json, void **out_exif, int *out_size,
                                     char **out_xmp, char *error, int error_size) {
+    if (!out_exif || !out_size || !out_xmp || exif_size < 0 || (exif_size > 0 && !exif)) {
+        if (error && error_size > 0) std::snprintf(error, size_t(error_size), "Invalid export metadata arguments");
+        return -1;
+    }
     *out_exif = nullptr; *out_xmp = nullptr; *out_size = 0;
     try {
     QByteArray encoded, packet;
     QString problem;
     const auto describe = Metadata::describeFromMap(QJsonDocument::fromJson(QByteArray(description_json ? description_json : "{}")).object().toVariantMap());
-    if (!Metadata::exportPackets(QByteArray(static_cast<const char *>(exif), exif_size), QByteArray(xmp ? xmp : ""), flags, describe, &encoded, &packet, &problem)) {
+    const QByteArray exifIn = exif_size > 0 ? QByteArray(static_cast<const char *>(exif), exif_size) : QByteArray();
+    if (!Metadata::exportPackets(exifIn, QByteArray(xmp ? xmp : ""), flags, describe, &encoded, &packet, &problem)) {
         if (error && error_size > 0) std::snprintf(error, size_t(error_size), "%s", problem.toUtf8().constData());
         return -1;
     }

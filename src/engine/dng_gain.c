@@ -74,19 +74,20 @@ void process(dt_iop_module_t *self,dt_dev_pixelpipe_iop_t *piece,const void *con
     for(int p=0;p<count;++p) {
       const size_t index=(size_t)row*roi_out->width+p;
       float *v=out+4*index;
-      if(!valid || !isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+      v[3]=in[4*index+3];
+      if(!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
       for(int c=0;c<3;++c) v[c]*=m->baseline;
+      if(!valid) continue;
       const double x=(points[2*p]*m->width/piece->pipe->iwidth-m->active[1])/(m->active[3]-m->active[1]);
       const double y=(points[2*p+1]*m->height/piece->pipe->iheight-m->active[0])/(m->active[2]-m->active[0]);
       const float gain=oma_dng_gain_at(m,x,y,v);
       for(int c=0;c<3;++c) v[c]*=gain;
-      v[3]=in[4*index+3];
     }
   }
   dt_free_align(points);
   dt_ioppr_transform_image_colorspace_rgb(out,out,roi_out->width,roi_out->height,rimm,work,"DNG profile gain output");
 }
 void init_pipe(dt_iop_module_t *self,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece)
-{ piece->data=calloc(1,sizeof(dt_iop_omarawdnggain_data_t)); ((dt_iop_omarawdnggain_data_t *)piece->data)->image=-1; }
+{ piece->data=calloc(1,sizeof(dt_iop_omarawdnggain_data_t)); if(piece->data) ((dt_iop_omarawdnggain_data_t *)piece->data)->image=-1; }
 void cleanup_pipe(dt_iop_module_t *self,dt_dev_pixelpipe_t *pipe,dt_dev_pixelpipe_iop_t *piece)
-{ oma_dng_gain_clear(&((dt_iop_omarawdnggain_data_t *)piece->data)->map); free(piece->data); piece->data=NULL; }
+{ if(piece->data) oma_dng_gain_clear(&((dt_iop_omarawdnggain_data_t *)piece->data)->map); free(piece->data); piece->data=NULL; }

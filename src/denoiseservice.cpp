@@ -15,8 +15,14 @@
 #include <QTemporaryFile>
 #include <QUrl>
 #include <QDateTime>
+#include <QPointer>
+#include <QThreadPool>
+#include <cerrno>
 #include <cmath>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 DenoiseService::DenoiseService(EngineService *engine) : QObject(engine), m_engine(engine) {
@@ -35,6 +41,7 @@ DenoiseService::DenoiseService(EngineService *engine) : QObject(engine), m_engin
         if (m_photoId == m_engine->imageId() && m_photoPath == m_engine->imagePath()) return;
         m_photoId = m_engine->imageId(); m_photoPath = m_engine->imagePath();
         if (m_busy && !m_installing && !m_finishingCopy) cancel();
+        else if (!m_busy && !m_finishingCopy) m_temp.reset();
         clearPreview(); m_image = -1; m_iso = 0; m_x = m_y = .5;
         m_previewArea.clear(); m_navigationPending = false; emit previewAreaChanged();
         m_sensor.clear(); m_model.clear(); m_actualBackend.clear(); emit changed();
@@ -81,6 +88,7 @@ DenoiseService::DenoiseService(EngineService *engine) : QObject(engine), m_engin
     connect(engine, &EngineService::denoiseCopyPrepared, this, [this](const QString &path, const QString &error) {
         if (!m_finishingCopy || path != m_destination) return;
         m_finishingCopy = false;
+        m_temp.reset();
         if (!error.isEmpty()) {
             fail(tr("DNG saved at %1, but its edits could not be copied: %2").arg(path, error)); return;
         }
@@ -186,7 +194,7 @@ void DenoiseService::cancel() {
 }
 void DenoiseService::fail(const QString &message) {
     m_navigationPending = false;
-    m_timeout.stop(); m_busy = false; m_installing = false; m_status = message; emit changed(); emit operationFailed(message);
+    m_timeout.stop(); m_busy = false; m_installing = false; m_temp.reset(); m_status = message; emit changed(); emit operationFailed(message);
 }
 void DenoiseService::install() {
     if (!mutableSetting()) return;
@@ -304,6 +312,7 @@ void DenoiseService::launch() {
 }
 void DenoiseService::readOutput() {
     m_output += m_process.readAllStandardOutput();
+    if (m_output.size() > 65536) { stop(); fail(tr("Invalid response from AI denoise worker.")); return; }
     while (m_output.contains('\n')) {
         const int end = m_output.indexOf('\n'); const auto line = m_output.left(end); m_output.remove(0, end+1);
         const auto answer = QJsonDocument::fromJson(line).object();
@@ -344,27 +353,81 @@ void DenoiseService::finished(int code, QProcess::ExitStatus exit) {
         if (m_busy && m_temp) m_engine->renderDenoisePreview(m_serial, m_temp, m_source, m_previewValues);
         return;
     }
-    const QString generated = m_temp->filePath("denoised.dng"); QString error;
-    if (!Metadata::copyDenoiseMetadata(m_source, generated, &error)) { fail(tr("Cannot preserve camera metadata: %1").arg(error)); return; }
-    // Stage on the destination filesystem. link() publishes atomically and
-    // refuses existing names, including dangling symlinks, without a race.
-    QTemporaryFile stage(QFileInfo(m_destination).absolutePath() + "/.omaraw-denoise-XXXXXX.dng");
-    QFile input(generated);
-    if (!stage.open() || !input.open(QIODevice::ReadOnly)) { fail(tr("Cannot prepare the DNG copy in the destination folder.")); return; }
-    while (!input.atEnd()) {
-        const auto bytes = input.read(1024 * 1024);
-        if (bytes.isEmpty() || stage.write(bytes) != bytes.size()) { fail(tr("Could not write the DNG copy. Check free disk space.")); return; }
-    }
-    if (!stage.flush() || ::fsync(stage.handle())) {
-        fail(tr("Could not write the DNG copy. Check free disk space.")); return;
-    }
-    // A long denoise and staging copy leave time for another application to
-    // create an edit sidecar. Check again immediately before publication.
-    for (const auto &sidecar : Metadata::sidecarNames(m_destination))
-        if (QFileInfo::exists(sidecar) || QFileInfo(sidecar).isSymLink()) { fail(tr("A sidecar now uses that name. Choose a new DNG filename.")); return; }
-    if (::link(QFile::encodeName(stage.fileName()).constData(), QFile::encodeName(m_destination).constData())) {
-        fail(tr("Cannot save the DNG copy. Check disk space, permissions and that the filename is unused.")); return;
-    }
-    m_finishingCopy = true; m_status = tr("Keeping your edits on the denoised copy…"); emit changed();
-    m_engine->prepareDenoiseCopy(m_destination, m_copyValues);
+    const QString generated = m_temp->filePath("denoised.dng");
+    const QString sourcePath = m_source, destPath = m_destination;
+    const auto tempKeep = m_temp;
+    const int ticket = ++m_serial;
+    m_status = tr("Saving denoised DNG copy…"); emit changed();
+    QPointer<DenoiseService> self(this);
+    QThreadPool::globalInstance()->start([self, ticket, tempKeep, sourcePath, generated, destPath] {
+        QString err;
+        if (!Metadata::copyDenoiseMetadata(sourcePath, generated, &err)) {
+            err = DenoiseService::tr("Cannot preserve camera metadata: %1").arg(err);
+        } else {
+            // Stage on the destination filesystem. Publish atomically without
+            // overwriting existing names; fall back to renameat2(RENAME_NOREPLACE)
+            // on filesystems without hard links (FAT32/exFAT).
+            QTemporaryFile stage(QFileInfo(destPath).absolutePath() + "/.omaraw-denoise-XXXXXX.dng");
+            QFile input(generated);
+            if (!stage.open() || !input.open(QIODevice::ReadOnly)) {
+                err = DenoiseService::tr("Cannot prepare the DNG copy in the destination folder.");
+            } else {
+                while (!input.atEnd()) {
+                    const auto bytes = input.read(1024 * 1024);
+                    if (bytes.isEmpty() || stage.write(bytes) != bytes.size()) {
+                        err = DenoiseService::tr("Could not write the DNG copy. Check free disk space.");
+                        break;
+                    }
+                }
+                if (err.isEmpty() && (!stage.flush() || ::fsync(stage.handle()))) {
+                    err = DenoiseService::tr("Could not write the DNG copy. Check free disk space.");
+                }
+                if (err.isEmpty()) {
+                    const mode_t mask = ::umask(0); ::umask(mask);
+                    ::fchmod(stage.handle(), 0666 & ~mask);
+                }
+                if (err.isEmpty()) {
+                    for (const auto &sidecar : Metadata::sidecarNames(destPath))
+                        if (QFileInfo::exists(sidecar) || QFileInfo(sidecar).isSymLink()) {
+                            err = DenoiseService::tr("A sidecar now uses that name. Choose a new DNG filename.");
+                            break;
+                        }
+                }
+                if (err.isEmpty()) {
+                    const QByteArray fromB = QFile::encodeName(stage.fileName());
+                    const QByteArray toB = QFile::encodeName(destPath);
+                    if (::link(fromB.constData(), toB.constData()) != 0) {
+                        const int linkErr = errno;
+                        bool published = false;
+                        if (linkErr == EOPNOTSUPP || linkErr == EPERM || linkErr == ENOSYS) {
+#ifdef SYS_renameat2
+                            if (::syscall(SYS_renameat2, AT_FDCWD, fromB.constData(), AT_FDCWD, toB.constData(), 1 /* RENAME_NOREPLACE */) == 0) {
+                                stage.setAutoRemove(false);
+                                published = true;
+                            } else if (errno == EINVAL || errno == ENOSYS) {
+                                // Filesystem lacks RENAME_NOREPLACE (e.g. older exFAT/FUSE): check unused and rename.
+                                const QFileInfo dstInfo(destPath);
+                                if (!dstInfo.exists() && !dstInfo.isSymLink() && ::rename(fromB.constData(), toB.constData()) == 0) {
+                                    stage.setAutoRemove(false);
+                                    published = true;
+                                }
+                            }
+#endif
+                        }
+                        if (!published)
+                            err = DenoiseService::tr("Cannot save the DNG copy. Check disk space, permissions and that the filename is unused.");
+                    }
+                }
+            }
+        }
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, ticket, err, destPath] {
+            if (!self || !self->m_busy || ticket != self->m_serial) return;
+            if (!err.isEmpty()) { self->fail(err); return; }
+            self->m_finishingCopy = true;
+            self->m_status = DenoiseService::tr("Keeping your edits on the denoised copy…");
+            emit self->changed();
+            self->m_engine->prepareDenoiseCopy(destPath, self->m_copyValues);
+        }, Qt::QueuedConnection);
+    });
 }

@@ -111,7 +111,11 @@ static uint64_t scan(int directory, int working_only)
 static int lock_directory(int directory)
 {
     int fd = openat(directory, ".omaraw-working.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if(fd >= 0 && flock(fd, LOCK_EX)) { close(fd); fd = -1; }
+    if(fd >= 0) {
+        int rc;
+        do { rc = flock(fd, LOCK_EX); } while(rc < 0 && errno == EINTR);
+        if(rc) { close(fd); fd = -1; }
+    }
     return fd;
 }
 
@@ -142,14 +146,16 @@ static int map_buffer(buffer *b)
     uint64_t free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
     uint64_t used = scan(dir, 0);
     if(reclaim_previews && (used > disk_limit || b->bytes > disk_limit - used
-                           || free_bytes < b->bytes + 512 * MIB))
+                           || free_bytes < 512 * MIB || b->bytes > free_bytes - 512 * MIB))
     {
         const uint64_t working = scan(dir, 1);
         if(working > disk_limit || b->bytes > disk_limit - working) goto done;
         uint64_t preview_limit = disk_limit - working - b->bytes;
-        if(free_bytes < b->bytes + 512 * MIB)
+        if(free_bytes < 512 * MIB || b->bytes > free_bytes - 512 * MIB)
         {
-            const uint64_t need = b->bytes + 512 * MIB - free_bytes;
+            const uint64_t need = (free_bytes < 512 * MIB)
+                ? (512 * MIB - free_bytes) + (b->bytes > UINT64_MAX - (512 * MIB - free_bytes) ? 0 : b->bytes)
+                : b->bytes - (free_bytes - 512 * MIB);
             const uint64_t previews = used > working ? used - working : 0;
             const uint64_t target = previews > need ? previews - need : 0;
             if(target < preview_limit) preview_limit = target;
@@ -197,10 +203,11 @@ void *oma_working_alloc(size_t bytes)
     b->fd = b->directory = -1;
     pthread_mutex_lock(&mutex);
     const int large = bytes >= 8 * MIB;
+    const uint64_t avail = available_bytes();
     const int pressure = large && memory_limit
         && (bytes > working_limit || stats.ram_bytes > working_limit - bytes
-            || resident_bytes() + bytes > memory_limit
-            || available_bytes() < bytes + 512 * MIB);
+            || bytes > memory_limit || resident_bytes() > memory_limit - bytes
+            || avail < 512 * MIB || bytes > avail - 512 * MIB);
     if(!pressure)
     {
         if(large)
@@ -271,10 +278,11 @@ static int back_existing(const void *pixels, size_t preserve)
 int oma_working_prepare(const void *input, size_t input_bytes, void *output, size_t anticipated_bytes)
 {
     pthread_mutex_lock(&mutex);
+    const uint64_t avail = available_bytes();
     const int pressure = memory_limit
         && (stats.ram_bytes > working_limit || anticipated_bytes > memory_limit
             || resident_bytes() > memory_limit - anticipated_bytes
-            || available_bytes() < anticipated_bytes + 512 * MIB);
+            || avail < 512 * MIB || anticipated_bytes > avail - 512 * MIB);
     int ok = 1;
     if(pressure)
     {

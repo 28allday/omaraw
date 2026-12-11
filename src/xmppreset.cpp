@@ -691,9 +691,11 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
                              {"PostCropVignetteAmount", "vignette", "brightness", "EnableEffects", -100, 100, .01}}) {
         if (!fields.contains(m.source))
             continue;
-        double n;
+        double n = 0;
         const double lrDefault = QString::fromLatin1(m.source) == "Sharpness" ? (raw ? 40 : 0) : QString::fromLatin1(m.source) == "SharpenRadius" ? 1 : 0;
-        if (atDefault(m.source, n = fields.value(m.source).toString().toDouble(), lrDefault)) continue;
+        bool numOk = false;
+        n = fields.value(m.source).toString().toDouble(&numOk);
+        if (numOk && atDefault(m.source, n, lrDefault)) continue;
         if (number(m.source, m.low, m.high, n) && enabled(m.source, m.group) &&
             (QString::fromLatin1(m.source) != "PostCropVignetteAmount" || enabled(m.source, "EnableVignettes"))) {
             double mapped = n * m.scale;
@@ -784,15 +786,20 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
         used.insert("HasCrop");
         double angle = 0;
         if (fields.contains("CropAngle")) number("CropAngle", -45, 45, angle);
-        if (ok && has && qAbs(angle) > 0.01) {
+        if (!ok) {
+            out.error = QStringLiteral("HasCrop is not a valid flag");
+        } else if (has && qAbs(angle) > 0.01) {
             for (const char *k : {"CropLeft", "CropTop", "CropRight", "CropBottom"}) used.insert(k);
             warn("CropAngle", "a straightened crop is not converted; crop the photo again");
-        } else if (ok && has) {
+        } else if (has) {
             double l = 0, t = 0, r = 1, b = 1;
-            if (number("CropLeft", 0, 1, l) && number("CropTop", 0, 1, t) && number("CropRight", 0, 1, r) && number("CropBottom", 0, 1, b)
-                && r > l && b > t) {
-                put("crop", "cx", l); put("crop", "cy", t); put("crop", "cw", r); put("crop", "ch", b);
-                out.converted << "Crop → Crop (check the frame)";
+            if (number("CropLeft", 0, 1, l) && number("CropTop", 0, 1, t) && number("CropRight", 0, 1, r) && number("CropBottom", 0, 1, b)) {
+                if (r > l && b > t) {
+                    put("crop", "cx", l); put("crop", "cy", t); put("crop", "cw", r); put("crop", "ch", b);
+                    out.converted << "Crop → Crop (check the frame)";
+                } else {
+                    out.error = QStringLiteral("Crop bounds are inverted");
+                }
             }
         } else for (const char *k : {"CropLeft", "CropTop", "CropRight", "CropBottom", "CropAngle"}) used.insert(k);
     }
@@ -849,7 +856,8 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
     // The source editor's curves are smooth splines through their points.
     auto eval = [](const QVariantMap &c, double x) {
         const QVariantList xl = c.value("xs").toList(), yl = c.value("ys").toList();
-        const int n = int(xl.size());
+        const int n = int(std::min(xl.size(), yl.size()));
+        if (n < 2) return qBound(0.0, x, 1.0);
         std::vector<double> X(n), Y(n), m(n, 0.0);
         for (int i = 0; i < n; ++i) { X[i] = xl[i].toDouble(); Y[i] = yl[i].toDouble(); }
         if (n > 2) {   // natural cubic spline: second derivatives by the tridiagonal sweep
@@ -901,13 +909,17 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
         QVariantMap master = hasMaster ? curve(curveBase) : identity;
         QVariantList channels;
         bool coloured = false;
+        bool curvesValid = !master.isEmpty();
         for (const auto *channel : {"Red", "Green", "Blue"}) {
             const QString key = rgbBase + QLatin1String(channel);
             const auto c = fields.contains(key) ? curve(key) : identity;
+            if (c.isEmpty()) curvesValid = false;
             channels << c;
             coloured |= c.value("xs") != c.value("ys");
         }
-        if (sidecar && master.value("xs") == master.value("ys") && !coloured) {
+        if (!curvesValid) {
+            // Invalid curve error already recorded by curve().
+        } else if (sidecar && master.value("xs") == master.value("ys") && !coloured) {
             // A straight line: the source editor writes one for every photo.
             for (const auto &key : curveKeys) used.insert(key);
             used.insert(curveBase == "ToneCurvePV2012" ? "ToneCurveName2012" : "ToneCurveName");

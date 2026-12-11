@@ -4,10 +4,15 @@
 #include <QDataStream>
 #include <QtEndian>
 #include <QFile>
+#include <QFileInfo>
+#include <QTemporaryFile>
 #include <tiffio.h>
 #include <memory>
 #include <QSaveFile>
 #include <QDebug>
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
 
 #include <exiv2/exiv2.hpp>
 
@@ -69,7 +74,11 @@ QString write(const QString &path, const QImage &src, int bpp, const QByteArray 
     if (src.isNull()) return QStringLiteral("nothing to write");
     if (src.width() > 30000 || src.height() > 30000) return QStringLiteral("PSD holds at most 30000 px a side");
     bpp = bpp == 16 ? 16 : 8;
+    const quint64 imageBytes = quint64(src.width()) * quint64(src.height()) * 3ULL * quint64(bpp / 8);
+    const quint64 totalEst = 256ULL + quint64(icc.size()) + imageBytes;
+    if (totalEst > 0x7FFFFFFFULL) return QStringLiteral("PSD version 1 files cannot exceed 2 GiB; use 8-bit or a smaller size");
     const QImage img = src.convertToFormat(bpp == 16 ? QImage::Format_RGBX64 : QImage::Format_RGB32);
+    if (img.isNull()) return QStringLiteral("cannot allocate memory to convert image for PSD");
     const int w = img.width(), h = img.height();
 
     QSaveFile file(path);
@@ -128,6 +137,9 @@ QString fromTiff(const QString &tiff, const QString &psd, int bpp, int ppi) {
     if (scanline != uint64_t(width) * samples * (bits / 8))
         return QStringLiteral("invalid engine TIFF row size");
     bpp = bpp == 16 ? 16 : 8;
+    const quint64 psdBytes = 256ULL + quint64(width) * quint64(height) * 3ULL * quint64(bpp / 8);
+    if (psdBytes > 0x7F000000ULL)
+        return QStringLiteral("PSD version 1 files cannot exceed 2 GiB; use 8-bit or a smaller size");
     // The profile the engine embedded, byte for byte, and the metadata it
     // wrote (EXIF, IPTC, XMP), which the PSD carries in its resources.
     QByteArray icc;
@@ -146,11 +158,15 @@ QString fromTiff(const QString &tiff, const QString &psd, int bpp, int ppi) {
         if (TIFFGetField(input.get(), TIFFTAG_ICCPROFILE, &size, &profile) && size <= INT_MAX)
             icc = QByteArray(static_cast<const char *>(profile), int(size));
     }
-    QSaveFile file(psd);
-    if (!file.open(QIODevice::WriteOnly)) return QStringLiteral("cannot write %1").arg(psd);
+    QTemporaryFile file(QFileInfo(psd).absolutePath() + QStringLiteral("/.omaraw-psd-XXXXXX.psd"));
+    file.setAutoRemove(true);
+    if (!file.open()) return QStringLiteral("cannot write %1").arg(psd);
+    const QString staged = file.fileName();
     QDataStream stream(&file); stream.setByteOrder(QDataStream::BigEndian);
     header(stream, int(width), int(height), bpp, icc, ppi);
     const qint64 start = file.pos(), rowBytes = qint64(width) * (bpp / 8), planeBytes = rowBytes * height;
+    if (quint64(start) + quint64(planeBytes) * 3ULL > 0x7FFFFFFFULL)
+        return QStringLiteral("PSD version 1 files cannot exceed 2 GiB; use 8-bit or a smaller size");
     // uint16_t storage guarantees alignment for libtiff's native 16-bit samples.
     std::vector<quint16> row((scanline + 1) / 2);
     QByteArray plane(qsizetype(rowBytes), Qt::Uninitialized);
@@ -170,12 +186,13 @@ QString fromTiff(const QString &tiff, const QString &psd, int bpp, int ppi) {
                 return QStringLiteral("write failed: %1").arg(file.errorString());
         }
     }
-    if (stream.status() != QDataStream::Ok || !file.commit())
+    if (stream.status() != QDataStream::Ok || !file.flush())
         return QStringLiteral("write failed: %1").arg(file.errorString());
+    file.close();
     input.reset();
     if (!exif.empty() || !iptc.empty() || !xmp.empty()) {
         try {
-            auto out = Exiv2::ImageFactory::open(psd.toStdString());
+            auto out = Exiv2::ImageFactory::open(staged.toStdString());
             if (out.get()) {
                 out->readMetadata();
                 // TIFF structure tags describe the container, not the picture
@@ -196,6 +213,10 @@ QString fromTiff(const QString &tiff, const QString &psd, int bpp, int ppi) {
             return QStringLiteral("PSD written without its metadata: %1").arg(QString::fromUtf8(e.what()));
         }
     }
+    if (QFile::exists(psd)) QFile::remove(psd);
+    if (!QFile::rename(staged, psd))
+        return QStringLiteral("write failed: cannot publish %1").arg(psd);
+    file.setAutoRemove(false);
     QFile::remove(tiff);
     return QString();
 }
