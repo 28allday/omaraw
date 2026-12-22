@@ -37,7 +37,7 @@ QtObject {
     // The last value sent: a release, arrow step or typed value that was
     // already sent by its own push is not sent a second time.
     property var lastSent: undefined
-    function transmit(value) { lastSent = value; root.send(value) }
+    function transmit(value) { root.send(value); lastSent = value }
     function push(value) {
         previewEditing(true)
         pending = value; has = true
@@ -62,6 +62,9 @@ QtObject {
         function onEditStateReplaced() { root.drop() }
         function onHistoryJumped() { root.drop() }
         function onImageChanged() { root.drop() }
+        // After a reset, preset or paste the same value is a new edit. The
+        // control's own send comes here too, before it is noted.
+        function onEditedElsewhere() { root.lastSent = undefined }
         // Auto must meter the latest requested value, even if its preview
         // has kept this sample waiting in the control.
         function onAutoExposureRequested() { if (root.has) root.flush(root.pending) }
