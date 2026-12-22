@@ -258,6 +258,8 @@ QString Thumbnailer::cacheKey(const QString &path, qint64 mtime, int maxEdge, in
     // Rebuild old source/size thumbnails made from tiny embedded previews.
     // Keep edge-zero edited masters: these are the authoritative user edits.
     if (maxEdge > 0) h.addData(QByteArrayLiteral("preview-v2"));
+    // And CR2 ones made from the pink sensor-colour bitmap.
+    if (maxEdge > 0 && path.endsWith(QLatin1String(".cr2"), Qt::CaseInsensitive)) h.addData(QByteArrayLiteral("cr2-v2"));
     if (variant) h.addData(QByteArray("v") + QByteArray::number(variant));
     return QString::fromLatin1(h.result().toHex().left(24));
 }
