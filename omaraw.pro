@@ -82,6 +82,7 @@ include(engine.pri)
 
 include(colour.pri)
 HEADERS += src/imagematchmath.h src/imagematch.h src/imagematchservice.h
+HEADERS += src/parallelrows.h
 SOURCES += src/imagematch.cpp src/imagematchservice.cpp
 HEADERS += src/exportstate.h
 HEADERS += src/labcolour.h

@@ -8,9 +8,12 @@ struct ResourceBudget {
     static ResourceBudget forMemory(int mib) {
         mib = qBound(1024, mib, 65536);
         const int work = qMax(512, mib * 40 / 100), remaining = mib - work;
-        const int source = remaining / 2, contexts = remaining / 3;
-        const int detail = remaining * 2 / 15, overview = remaining / 60;
+        // Finished pictures are small for the time they save: they make going
+        // to the next photo and back immediate. A decoded RAW is large and
+        // only spares a decode, so a few of those are enough.
+        const int source = remaining / 4, contexts = remaining / 3;
+        const int detail = remaining * 2 / 15, overview = remaining / 8;
         return {work, source, contexts, detail, overview,
-                mib - work - source - contexts - detail - overview};
+                qMin(mib - work - source - contexts - detail - overview, remaining / 60)};
     }
 };

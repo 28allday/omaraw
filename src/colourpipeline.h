@@ -68,6 +68,7 @@ public:
     QImage present(const QImage &image) const; // selected view, still float sRGB
     static QImage linear(const QImage &image); // ICC input bridge; no view
     static QImage srgb(const QImage &image);   // standard encoded float; no view
+    static QImage argb32(const QImage &image);   // same pixels as convertToFormat, over several cores
     static QImage srgb8(const QImage &image);
     static QString bundledHash();
     static std::string qualificationCachePath(const char *tag);

@@ -385,7 +385,13 @@ int oma_engine_open_version(const char *path, int version) {
 
 int oma_engine_open(const char *path) { return oma_engine_open_version(path, 0); }
 
+// Every getter asks, and reading a photo's controls is hundreds of getters.
+// The answer (a query, a stat and a checksum) holds for one such burst.
+static int g_source_checked = -1;
+static gint64 g_source_checked_at = 0;
 static int source_available(int imgid) {
+    if (imgid == g_source_checked && g_get_monotonic_time() - g_source_checked_at < 50000) return 0;
+    g_source_checked = -1;
     char path[PATH_MAX] = {0}; gboolean cached = TRUE;
     dt_image_full_path(imgid, path, sizeof path, &cached);
     if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
@@ -395,12 +401,18 @@ static int source_available(int imgid) {
     if (!g_source_versions) g_source_versions = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     char *key = preview_source_key(imgid);
     const char *previous = g_hash_table_lookup(g_source_versions, GINT_TO_POINTER(imgid));
-    if (!g_strcmp0(previous, key)) { g_free(key); return 0; }
+    if (!g_strcmp0(previous, key)) {
+        g_free(key);
+        g_source_checked = imgid; g_source_checked_at = g_get_monotonic_time();
+        return 0;
+    }
     // Full decoded buffers are keyed by image id, not file identity. Evict
     // them explicitly: dt_mipmap_cache_remove only removes LDR thumbnails.
     // First use is also invalidated in case import or an earlier context
-    // decoded the image before its identity was recorded here.
-    clear_preview_cache();
+    // decoded the image before its identity was recorded here. Only its own
+    // previews: opening another photo or a comparison copy must not take the
+    // open photo's prepared stages with it.
+    clear_comparison_preview(imgid);
     clear_overviews(imgid);
     if (g_dev_imgid == imgid) {
         dt_dev_cleanup(&g_dev); dt_dev_init(&g_dev, FALSE); g_dev_imgid = -1;
@@ -762,6 +774,7 @@ void oma_engine_comparison_remove(int imgid) {
     dt_mipmap_cache_evict_at_size(imgid, DT_MIPMAP_FULL);
     dt_mipmap_cache_evict_at_size(imgid, DT_MIPMAP_F);
     if (g_source_versions) g_hash_table_remove(g_source_versions, GINT_TO_POINTER(imgid));
+    g_source_checked = -1;
     g_queue_remove(&g_sources, GINT_TO_POINTER(imgid + 1));
 }
 static void cleanup_comparisons(void) {
@@ -776,6 +789,7 @@ static void cleanup_comparisons(void) {
 
 int oma_engine_relink_folder(const char *old_dir, const char *new_dir) {
     if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
+    g_source_checked = -1;
     // Drop the loaded develop: its image may live in the moved roll.
     if (g_dev_imgid >= 0) { dt_dev_cleanup(&g_dev); dt_dev_init(&g_dev, FALSE); g_dev_imgid = -1; }
     sqlite3_stmt *stmt = NULL;
@@ -795,6 +809,7 @@ int oma_engine_relink_folder(const char *old_dir, const char *new_dir) {
 
 int oma_engine_move_image(const char *old_path, const char *new_path) {
     if (!g_inited) { set_error("engine not initialised", NULL); return -1; }
+    g_source_checked = -1;
     gchar *old_dir = g_path_get_dirname(old_path), *old_base = g_path_get_basename(old_path);
     gchar *new_dir = g_path_get_dirname(new_path), *new_base = g_path_get_basename(new_path);
     int rc = 0;

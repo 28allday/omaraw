@@ -59,6 +59,8 @@ Item {
     Connections {
         target: engine
         function onRenderedChanged() { root.askHistogram() }
+        // The settings are read back after the picture they made.
+        function onHistoryChanged() { root.askHistogram() }
         function onImageChanged() { root.dragIndex = -1 }
         function onEditStateReplaced() { root.dragIndex = -1 }
         function onHistoryJumped() { root.dragIndex = -1 }

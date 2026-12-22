@@ -60,6 +60,12 @@ int ColourPipeline::chain(const oma_chain_stage_t *stages, int count, const floa
     const bool primary = std::any_of(stages, stages + count, [](const auto &s) { return s.kind == OMA_CHAIN_PRIMARY_GRADE; });
     if (primary) { if (cpuMs >= 0) ++primaryOffers; else ++primaryAttempts; }
     if (!gpuEnabled() || qEnvironmentVariable("OMA_GPU") == "cpu") return 0;
+    // A fitted preview is done on the cores before it could cross to the
+    // graphics card and back, and a slider would qualify every new value on
+    // the way, in competition with its own frames. Exports and large detail
+    // still go there. An explicit OMARAW_CHAIN=1 keeps small ones testable.
+    static const bool forced = qEnvironmentVariable("OMARAW_CHAIN") == "1";
+    if (!forced && qint64(w) * h < 6'000'000) return 0;
     if (primary && cpuMs >= 0 && m_primaryInteractive.load()) return 0;
     // The primary wheels shown but at rest describe identity stages
     // (the kernels in gpu/src/chain.h test the same values). A chain of

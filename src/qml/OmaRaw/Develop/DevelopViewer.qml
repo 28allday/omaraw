@@ -274,7 +274,9 @@ Rectangle {
             height: view.fitH * view.zoom
             x: Math.max(0, (view.contentWidth - width) / 2)
             y: Math.max(0, (view.contentHeight - height) / 2)
-            source: engine.renderSource
+            // A hidden workspace's viewer keeps what it has: following every
+            // render would upload each frame of a drag twice.
+            Binding on source { when: root.visible; value: engine.renderSource; restoreMode: Binding.RestoreNone }
             cache: false
             asynchronous: false
             fillMode: Image.Stretch
@@ -284,7 +286,7 @@ Rectangle {
             onHeightChanged: detailTimer.restart()
         }
         Repeater {
-            model: engine.detailTiles
+            model: root.visible ? engine.detailTiles : []
             Image {
                 required property var modelData
                 x: img.x + modelData.x * img.width

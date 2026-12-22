@@ -122,12 +122,21 @@ typedef struct {
     struct { int x, y, width, height; double scale; char *key; float *pixels; guint64 used; } areas[PREVIEW_AREAS];
     guint64 area_clock, used;
 } oma_preview_cache;
-#define PREVIEW_SLOTS 5
+// The smaller picture shown during a drag, slot 5; and a photo prepared
+// before it is opened, slots 6 and 7.
+#define PREVIEW_DRAG 4
+#define PREVIEW_AHEAD 5
+#define PREVIEW_SLOTS 8
 static oma_preview_cache g_previews[PREVIEW_SLOTS];
 static int repair_context_valid(oma_preview_cache *cache);
-static inline int preview_slot(int original, int reduced) { return original == 3 ? 4 : (reduced ? 2 : 0) + (original ? 1 : 0); }
+static inline int preview_slot(int original, int reduced) { return original == PREVIEW_AHEAD ? (reduced ? 7 : 6) : original == PREVIEW_DRAG ? 5 : original == 3 ? 4 : (reduced ? 2 : 0) + (original ? 1 : 0); }
 static inline dt_mipmap_size_t preview_mip(const oma_preview_cache *cache) { return cache->reduced ? DT_MIPMAP_F : DT_MIPMAP_FULL; }
 static gboolean g_reusable_preview = FALSE;
+// The smaller picture shown during a drag has a context of its own.
+// Sharing one, its frames pushed out the fitted view's denoised RAW stages,
+// which then had to be made again at both ends of every drag.
+static gboolean g_interactive_preview = FALSE;
+void oma_engine_set_interactive(int on) { g_interactive_preview = on != 0; }
 static oma_preview_stats g_preview_stats;
 // Retain final linear overviews across photo navigation without retaining
 // each photo's full-resolution intermediate buffers or an engine cache lock.
@@ -210,11 +219,14 @@ static void trim_preview_pipe(oma_preview_cache *cache, size_t limit) {
     dt_dev_pixelpipe_t *pipe = &cache->pipe;
     pipe->backbuf = NULL;
     while (pipe->cache.allmem > limit) {
-        int largest = -1;
+        // Longest unused first, by the engine's own ages. Going by size took
+        // whichever line came first, usually the denoised RAW every later
+        // step starts from.
+        int oldest = -1;
         for (int i = 2; i < pipe->cache.entries; ++i)
-            if (pipe->cache.data[i] && (largest < 0 || pipe->cache.size[i] > pipe->cache.size[largest])) largest = i;
-        if (largest < 0) { clear_preview(cache); break; }
-        dt_dev_pixelpipe_clear_cacheline(pipe, pipe->cache.data[largest], "preview retained budget");
+            if (pipe->cache.data[i] && (oldest < 0 || pipe->cache.used[i] > pipe->cache.used[oldest])) oldest = i;
+        if (oldest < 0) { clear_preview(cache); break; }
+        dt_dev_pixelpipe_clear_cacheline(pipe, pipe->cache.data[oldest], "preview retained budget");
     }
 }
 static size_t preview_context_bytes(const oma_preview_cache *cache) {
@@ -229,7 +241,9 @@ static size_t preview_context_total(void) {
     return bytes;
 }
 static void trim_preview_contexts(oma_preview_cache *keep) {
-    if (!g_context_budget) return;
+    // One made ahead is dropped as soon as its picture is, and must not take
+    // the open photo's prepared stages with it.
+    if (!g_context_budget || (keep && keep->original == PREVIEW_AHEAD)) return;
     size_t total = preview_context_total();
     while (total > g_context_budget) {
         oma_preview_cache *victim = NULL;
@@ -403,18 +417,17 @@ static void preview_dimensions(oma_preview_cache *cache) {
         cache->reference_height = pipe->processed_height;
     }
 }
-// Clone history onto existing private module instances. Changes to module
-// topology (including enabling/disabling) rebuild the context; parameter
-// and mask edits can retain nodes and cached results from unchanged earlier
-// stages. Never mutate DB history.
+// Clone history onto existing private module instances. Adding, removing or
+// moving a module rebuilds the context. Synching starts every node from its
+// default state, so switching one on or off, parameter and mask edits can
+// retain nodes and cached results from unchanged earlier stages. Never mutate DB history.
 static gboolean resync_preview(oma_preview_cache *cache) {
     if (load(cache->imgid)) return FALSE;
     GList *a = cache->dev.iop, *b = g_dev.iop;
     for (; a && b; a = a->next, b = b->next) {
         const dt_iop_module_t *old = a->data, *current = b->data;
         if (strcmp(old->op, current->op) || old->multi_priority != current->multi_priority
-            || old->params_size != current->params_size || old->iop_order != current->iop_order
-            || old->enabled != current->enabled) return FALSE;
+            || old->params_size != current->params_size || old->iop_order != current->iop_order) return FALSE;
     }
     if (a || b) return FALSE;
     GList *history = dt_history_duplicate(g_dev.history);
@@ -488,8 +501,8 @@ static oma_preview_cache *prepare_preview(int imgid, int original, int uncropped
         g_free(key); return cache;
     }
     char *source_key = preview_source_key(imgid);
-    if (g_reusable_preview && cache->ready && cache->reusable && !original && cache->imgid == imgid
-        && !cache->original && cache->reduced == reduced && cache->uncropped == uncropped && !g_strcmp0(cache->source_key, source_key)
+    if (g_reusable_preview && cache->ready && cache->reusable && (!original || original >= PREVIEW_DRAG) && cache->imgid == imgid
+        && cache->original == original && cache->reduced == reduced && cache->uncropped == uncropped && !g_strcmp0(cache->source_key, source_key)
         && resync_preview(cache)) {
         g_free(cache->key); cache->key = key; g_free(source_key);
         g_free(cache->resources_key); cache->resources_key = preview_resources_key(cache);
@@ -532,7 +545,8 @@ static oma_preview_cache *prepare_preview(int imgid, int original, int uncropped
     // budget after each render; the engine's independent 1/64-working-memory
     // trim otherwise throws those same intermediates away before each edit.
     const gboolean allocated = g_reusable_preview
-        ? dt_dev_pixelpipe_init_cached(&cache->pipe, 0, g_strcmp0(g_getenv("OMARAW_DETAIL_REUSE"), "0") ? 64 : 16, 0)
+        ? // A single fitted view needs far fewer than the tiles do.
+          dt_dev_pixelpipe_init_cached(&cache->pipe, 0, original == PREVIEW_DRAG ? 14 : reduced ? 24 : g_strcmp0(g_getenv("OMARAW_DETAIL_REUSE"), "0") ? 64 : 16, 0)
         : dt_dev_pixelpipe_init_export(&cache->pipe, 512, 512, IMAGEIO_RGB | IMAGEIO_FLOAT, FALSE);
     if (!allocated) {
         dt_mipmap_cache_release(&input); dt_dev_cleanup(&cache->dev);
@@ -575,6 +589,16 @@ static oma_preview_cache *prepare_geometry_preview(int imgid, int uncropped) {
 int oma_engine_preview_dimensions(int imgid, int original, int uncropped, int *width, int *height) {
     if (!g_inited || !width || !height) return -1;
     *width = *height = 0;
+    if (g_interactive_preview && !original && !uncropped) {
+        // The moving picture's own context has them (see render_preview).
+        const oma_preview_cache *moving = &g_previews[preview_slot(5, 1)];
+        if (moving->ready && moving->imgid == imgid && moving->key) {
+            char *key = preview_key(imgid);
+            const gboolean current = !g_strcmp0(key, moving->key);
+            g_free(key);
+            if (current) { *width = moving->reference_width; *height = moving->reference_height; return 0; }
+        }
+    }
     oma_preview_cache *cache = prepare_preview(imgid, original, uncropped, 0);
     if (!cache) return -1;
     *width = cache->pipe.processed_width; *height = cache->pipe.processed_height;
@@ -636,6 +660,26 @@ int oma_engine_raw_clipping(int imgid, int uncropped, int width, int height, uin
 static int preview_scaled_extent(const oma_preview_cache *cache, int extent, double scale) {
     return (int)(cache->pipe.iscale > 1.f ? ceil(extent * scale) : floor(extent * scale));
 }
+// Preview steps are a few milliseconds of memory-bound work each. A thread per
+// hyperthread makes them wait for one another; one per core does not.
+static int physical_cores(void) {
+    static int cores = 0;
+    if (cores) return cores;
+    int found = 0;
+    for (int cpu = 0; cpu < 1024; ++cpu) {
+        char path[96]; int first = -1;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        FILE *f = fopen(path, "r");
+        if (!f) { if (cpu > omp_get_num_procs()) break; continue; }
+        if (fscanf(f, "%d", &first) == 1 && first == cpu) ++found;
+        fclose(f);
+    }
+    return cores = found > 0 ? found : omp_get_num_procs();
+}
+static dt_iop_module_t *preview_module_named(oma_preview_cache *cache, const char *op) {
+    for (GList *l = cache->dev.iop; l; l = l->next) if (!strcmp(((dt_iop_module_t *)l->data)->op, op)) return l->data;
+    return NULL;
+}
 static int render_region_direct(oma_preview_cache *cache, int x, int y, int width, int height, double scale,
                                 float **out, int *w, int *h) {
     if(repair_context_valid(cache)) return -1;
@@ -661,7 +705,14 @@ static int render_region_direct(oma_preview_cache *cache, int x, int y, int widt
     const gboolean approximate = g_reduced_previews && g_set_approx_demosaic;
     if (approximate) g_set_approx_demosaic(TRUE);
     const uint64_t hits_before = pipe->cache.hits;
+    // Work split by hand uses the engine's own count, so both change together.
+    const int threads = darktable.num_openmp_threads;
+    // Full-size detail is long enough to gain from all of them.
+    darktable.num_openmp_threads = cache->reduced ? MIN(threads, physical_cores()) : threads;
+    omp_set_num_threads(darktable.num_openmp_threads);
     const gboolean interrupted = obsolete || dt_dev_pixelpipe_process_no_gamma(pipe, &cache->dev, x, y, width, height, scale);
+    darktable.num_openmp_threads = threads;
+    omp_set_num_threads(threads);
     ++g_preview_stats.region_renders;
     g_preview_stats.region_cache_hits += pipe->cache.hits - hits_before;
     if (approximate) g_set_approx_demosaic(FALSE);
@@ -694,7 +745,14 @@ static int render_region_direct(oma_preview_cache *cache, int x, int y, int widt
         trim_preview_pipe(cache, g_pipe_budget);
     }
     trim_preview_contexts(cache);
-    if (result) {
+    if (result == OMA_ENGINE_CANCELLED && cache->reusable) {
+        // The engine has already dropped the step it was stopped in. Keep the
+        // finished RAW stages, which the next edit starts from; let go of the
+        // adjustments, where several steps can be under way as one.
+        dt_iop_module_t *exposure = preview_module_named(cache, "exposure");
+        dt_dev_pixelpipe_cache_invalidate_later(pipe, exposure ? exposure->iop_order : 0, "cancelled preview");
+        dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    } else if (result) {
         clear_preview(cache);
         if (result != OMA_ENGINE_CANCELLED) set_error("preview render failed", NULL);
     }
@@ -863,6 +921,15 @@ static int render_preview(int imgid, int original, int uncropped, int max_w, int
     if (h) *h = 0;
     if (preview_cancelled()) return OMA_ENGINE_CANCELLED;
     int fw = 0, fh = 0;
+    const dt_mipmap_cache_t *mips = darktable.mipmap_cache;
+    // During a drag only the reduced context is brought up to date: it knows
+    // the full size too, and doing both took longer than many tools.
+    if (g_interactive_preview && g_reusable_preview && !original && !uncropped && g_reduced_previews && mips && !oma_engine_using_smart_preview(imgid)) {
+        const oma_preview_cache *open = &g_previews[preview_slot(0, 0)];
+        if (open->ready && open->imgid == imgid
+            && (open->pipe.iwidth > (int)mips->max_width[DT_MIPMAP_F] || open->pipe.iheight > (int)mips->max_height[DT_MIPMAP_F]))
+            prepare_preview(imgid, 5, 0, 1);
+    }
     if (max_w <= 0 || max_h <= 0 || oma_engine_preview_dimensions(imgid, original, uncropped, &fw, &fh) || fw <= 0 || fh <= 0) return -1;
     const gboolean smart = oma_engine_using_smart_preview(imgid);
     oma_preview_cache *geometry = &g_previews[preview_slot(original, 0)];
@@ -874,10 +941,11 @@ static int render_preview(int imgid, int original, int uncropped, int max_w, int
     const double scale = fmin(1.0, fmin((double)MIN(max_w, 4096) / fw, (double)MIN(max_h, 4096) / fh));
     const int width = MAX(1, (int)floor(fw * scale)), height = MAX(1, (int)floor(fh * scale));
     char *overview_key = NULL;
-    if (g_reusable_preview && !original && !uncropped && g_strcmp0(g_getenv("OMARAW_OVERVIEW_CACHE"), "0")) {
+    const gboolean ahead = original == PREVIEW_AHEAD;
+    if (g_reusable_preview && !g_interactive_preview && (!original || ahead) && !uncropped && g_strcmp0(g_getenv("OMARAW_OVERVIEW_CACHE"), "0")) {
         // Preparing dimensions has verified source availability/identity,
         // synchronized history and checked the active external LUT files.
-        const oma_preview_cache *cache = &g_previews[0];
+        const oma_preview_cache *cache = &g_previews[preview_slot(original, 0)];
         overview_key = g_strconcat(cache->key, ":", cache->resources_key, NULL);
         if (recall_overview(imgid, overview_key, width, height, out)) {
             *w = width; *h = height; g_free(overview_key); return 0;
@@ -891,11 +959,10 @@ static int render_preview(int imgid, int original, int uncropped, int max_w, int
     // reduced crop dimensions moves edges and rotated images by a pixel.
     int result = -1;
     oma_preview_cache *full = &g_previews[preview_slot(original, 0)];
-    const dt_mipmap_cache_t *mips = darktable.mipmap_cache;
     oma_preview_cache *reduced = NULL;
     if (g_reduced_previews && !oma_engine_using_smart_preview(imgid) && full->ready && mips
         && (full->pipe.iwidth > (int)mips->max_width[DT_MIPMAP_F] || full->pipe.iheight > (int)mips->max_height[DT_MIPMAP_F])) {
-        reduced = prepare_preview(imgid, original, uncropped, 1);
+        reduced = prepare_preview(imgid, g_interactive_preview && !original && !uncropped ? PREVIEW_DRAG : original, uncropped, 1);
         if (reduced && !(reduced->pipe.processed_width >= width && reduced->pipe.processed_height >= height)) reduced = NULL;
     }
     if (preview_cancelled()) { g_free(overview_key); return OMA_ENGINE_CANCELLED; }
@@ -931,6 +998,23 @@ int oma_engine_render_cached(int imgid, int max_w, int max_h, float **out, int *
     ++g_preview_stats.fallbacks;
     clear_preview_cache();
     return oma_engine_render(imgid, max_w, max_h, out, w, h);
+}
+// Makes the fitted overview of a photo that is likely to be opened next, for
+// oma_engine_render_cached to find. The open photo keeps its own contexts and
+// stays the last decoded source to be let go.
+int oma_engine_render_ahead(int imgid, int max_w, int max_h) {
+    if (!g_inited || max_w <= 0 || max_h <= 0) return -1;
+    if (preview_cancelled()) return OMA_ENGINE_CANCELLED;
+    if (oma_engine_using_smart_preview(imgid)) return 0;
+    float *out = NULL; int w = 0, h = 0;
+    g_reusable_preview = TRUE;
+    const int result = render_preview(imgid, PREVIEW_AHEAD, 0, max_w, max_h, &out, &w, &h);
+    g_reusable_preview = FALSE;
+    free(out);
+    clear_preview(&g_previews[preview_slot(PREVIEW_AHEAD, 0)]);
+    clear_preview(&g_previews[preview_slot(PREVIEW_AHEAD, 1)]);
+    if (g_dev_imgid >= 0 && g_dev_imgid != imgid) { note_source(g_dev_imgid); trim_sources(g_dev_imgid); }
+    return preview_cancelled() ? OMA_ENGINE_CANCELLED : result;
 }
 void oma_engine_preview_stats(oma_preview_stats *stats) {
     if (!stats) return;

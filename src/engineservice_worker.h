@@ -540,7 +540,38 @@ public slots:
 #endif
         return f;
     }
-    void render(int imgid, int w, int h, int gen, bool uncropped) {
+    // The RAW stages of the smaller picture shown during a drag, made ahead so
+    // the first movement of the first slider does not wait for them.
+    void warmInteractive(int imgid, int w, int h, int gen) {
+#ifdef OMARAW_ENGINE
+        PreviewRequest request(generation, gen);
+        if (request.cancelled()) return;
+        float *buf = nullptr; int rw = 0, rh = 0;
+        oma_engine_set_interactive(1);
+        oma_engine_render_cached(imgid, w, h, &buf, &rw, &rh);
+        oma_engine_set_interactive(0);
+        oma_engine_free(buf);
+#else
+        Q_UNUSED(imgid) Q_UNUSED(w) Q_UNUSED(h) Q_UNUSED(gen)
+#endif
+    }
+    // The picture of a photo that is not open yet. Quiet: whatever stops it
+    // is told when the photo is really opened.
+    void prepareAhead(const QString &path, int variant, int w, int h, int gen) {
+        bool done = true;
+#ifdef OMARAW_ENGINE
+        PreviewRequest request(generation, gen);
+        done = !request.cancelled();
+        if (done) {
+            const int id = oma_engine_open_version(path.toLocal8Bit().constData(), variant);
+            done = id < 0 || oma_engine_render_ahead(id, w, h) != OMA_ENGINE_CANCELLED;
+        }
+#else
+        Q_UNUSED(w) Q_UNUSED(h) Q_UNUSED(gen)
+#endif
+        emit aheadPrepared(path, variant, done);
+    }
+    void render(int imgid, int w, int h, int gen, bool uncropped, bool interactive) {
 #ifdef OMARAW_ENGINE
         // Applied on the worker, where the engine's contexts live. The call
         // is a no-op unless the setting actually changed.
@@ -549,10 +580,14 @@ public slots:
         if (request.cancelled()) { emit dropped(); return; }
         QElapsedTimer t; t.start();
         float *buf = nullptr; int rw = 0, rh = 0;
+        oma_engine_set_interactive(interactive);
         const int rc = uncropped ? oma_engine_render_uncropped(imgid, w, h, &buf, &rw, &rh)
             : qEnvironmentVariable("OMARAW_PREVIEW_CACHE") == QLatin1String("0")
                 ? oma_engine_render(imgid, w, h, &buf, &rw, &rh)
                 : oma_engine_render_cached(imgid, w, h, &buf, &rw, &rh);
+        int fw = 0, fh = 0;
+        if (rc == 0 && oma_engine_preview_dimensions(imgid, 0, uncropped, &fw, &fh) != 0) fw = fh = 0;
+        oma_engine_set_interactive(0);
         const qint64 engineMs = t.elapsed();
         if (request.cancelled() || rc == OMA_ENGINE_CANCELLED) { oma_engine_free(buf); emit dropped(); return; }
         if (rc == 0) {
@@ -573,21 +608,21 @@ public slots:
                 shownEncoded = ColourPipeline::srgb8(shown);
                 measured = proofGamut ? ColourPipeline::srgb8(Proof::apply(img, proofPath, proofIntent, false, nullptr)) : shownEncoded;
             }
-            int fw = 0, fh = 0;
-            if (oma_engine_preview_dimensions(imgid, 0, uncropped, &fw, &fh) != 0) fw = fh = 0;
             // Where a render's time actually goes. Engine work dominates;
             // see docs/PERFORMANCE.md before optimising anything on this side.
             if (qEnvironmentVariableIsSet("OMARAW_RENDER_SPLIT"))
                 qWarning("render split: total %lld ms, engine %lld ms, application %lld ms (%dx%d)",
                          t.elapsed(), engineMs, t.elapsed() - engineMs, rw, rh);
-            emit rendered(imgid, gen, shown, img, copy, shownEncoded, measured, fw, fh, int(t.elapsed()), editFlags(imgid));
+            const int displayRevision = DisplayColour::instance().revision();
+            const QImage display = DisplayColour::instance().convert(shown);
+            emit rendered(imgid, gen, display, displayRevision, shown, img, copy, shownEncoded, measured, fw, fh, int(t.elapsed()), editFlags(imgid));
         } else {
             emit dropped();
             emit renderFailed(imgid, gen);
             emit failed(QString::fromUtf8(oma_engine_error()));
         }
 #else
-        Q_UNUSED(imgid) Q_UNUSED(w) Q_UNUSED(h) Q_UNUSED(gen) Q_UNUSED(uncropped)
+        Q_UNUSED(imgid) Q_UNUSED(w) Q_UNUSED(h) Q_UNUSED(gen) Q_UNUSED(uncropped) Q_UNUSED(interactive)
         emit dropped(); emit renderFailed(imgid, gen); emit failed(QStringLiteral("no engine"));
 #endif
     }
@@ -674,11 +709,16 @@ public slots:
     // scene light on a lightness scale — L*/100, mid grey (18%) at 0.5, the
     // engine's "compensate middle grey" — and light past white piles up at
     // the right-hand end, as it does going into the curve.
-    void inputHistogram(int imgid, const QString &op, int serial) {
+    void inputHistogram(int imgid, const QString &op, int serial, int w, int h, int gen) {
 #ifdef OMARAW_ENGINE
+        // Any edit goes first; an unfinished histogram is asked for again.
+        PreviewRequest request(generation, gen);
+        if (request.cancelled()) { emit inputHistogramRead(imgid, op, serial, {}); return; }
         float *buf = nullptr; int rw = 0, rh = 0;
-        if (oma_engine_render_input(imgid, op.toLatin1().constData(), 256, 256, &buf, &rw, &rh) != 0) {
-            emit failed(QString::fromUtf8(oma_engine_error()));
+        const int rc = oma_engine_render_input(imgid, op.toLatin1().constData(), w, h, &buf, &rw, &rh);
+        if (rc != 0 || request.cancelled()) {
+            if (rc == 0) oma_engine_free(buf);
+            else if (rc != OMA_ENGINE_CANCELLED && !request.cancelled()) emit failed(QString::fromUtf8(oma_engine_error()));
             emit inputHistogramRead(imgid, op, serial, {});   // always answered, so the next can be asked
             return;
         }
@@ -688,15 +728,16 @@ public slots:
             const float f = y > 0.008856f ? std::cbrt(y) : 7.787f * y + 16.f / 116.f;
             return std::clamp(int((116.f * f - 16.f) / 100.f * 64.f), 0, 63); };   // 64 bins, as Backend::histogramOf
         QVector<int> bins[3] = {QVector<int>(64, 0), QVector<int>(64, 0), QVector<int>(64, 0)};
-        for (int y = 0; y < img.height(); ++y) {
+        const int step = qMax(1, qMax(img.width(), img.height()) / 256);
+        for (int y = 0; y < img.height(); y += step) {
             const float *p = reinterpret_cast<const float *>(img.constScanLine(y));
-            for (int x = 0; x < img.width(); ++x, p += 4) for (int c = 0; c < 3; ++c) bins[c][axis(p[c])] += 1;
+            for (int x = 0; x < img.width(); x += step, p += 4 * step) for (int c = 0; c < 3; ++c) bins[c][axis(p[c])] += 1;
         }
         QVariantList out;
         for (int c = 0; c < 3; ++c) { QVariantList ch; for (int v : bins[c]) ch << v; out << QVariant(ch); }
         emit inputHistogramRead(imgid, op, serial, out);
 #else
-        Q_UNUSED(imgid) Q_UNUSED(op) Q_UNUSED(serial)
+        Q_UNUSED(imgid) Q_UNUSED(op) Q_UNUSED(serial) Q_UNUSED(w) Q_UNUSED(h) Q_UNUSED(gen)
 #endif
     }
     // The neutral's chromaticity as colour calibration will see it: the
@@ -2695,6 +2736,7 @@ signals:
     void offlineDone(int done, int failed, bool cancelled, const QString &error);
     void detailRendered(int ticket, const QString &key, const QImage &image, const QString &error);
     void inited(bool ok, const QString &versionOrError);
+    void aheadPrepared(const QString &path, int variant, bool done);
     void opened(const QString &path, int variant, int imgid, const QString &error);
     void duplicated(const QString &path, int variant, int newVariant, const QString &error);
     void removed(const QString &path, int variant, const QString &error);
@@ -2703,7 +2745,7 @@ signals:
     void moved(const QString &oldPath, const QString &newPath, const QString &error);
     // `image` is float linear (proofed when proofing); `linear` is unproofed;
     // `plain` is standard sRGB for analysis/cache.
-    void rendered(int imgid, int gen, const QImage &image, const QImage &linear, const QImage &plain,
+    void rendered(int imgid, int gen, const QImage &display, int displayRevision, const QImage &image, const QImage &linear, const QImage &plain,
                   const QImage &encoded, const QImage &measured, int fullWidth, int fullHeight, int ms, int flags);
     void proofFailed(const QString &error);
     void paramsRead(int imgid, const QVariantList &params, const QVariantList &history, int historyEnd);

@@ -51,6 +51,14 @@ void EngineService::sourceRewritten(const QString &path) {
     if (m_lastAuto.path == path) m_lastAuto.sourceStamp = stamp;
 }
 
+// Leaving a photo cancels the render that ends a drag. Its last frame then
+// stands in for the thumbnail, so the photo is still marked as edited.
+void EngineService::flushEdited() {
+    if (!m_dirty || m_imgid < 0 || m_plain.isNull()) return;
+    m_dirty = false;
+    emit editedRender(m_path, m_variant, m_plain, m_renderFlags);
+}
+
 void EngineService::load(const QString &path, int variant) {
     QString kind;
     const QString stamp = sourceStamp(path, &kind);
@@ -96,12 +104,14 @@ void EngineService::load(const QString &path, int variant) {
     // an Undo held for it belonged to that photo.
     cancelAuto();
     m_heldSteps = 0;
+    flushEdited();
+    m_sinceLoad.start();
     m_path = path;
     m_variant = variant;
     m_imgid = -1;
     m_dirty = false;
     m_toolState.clear(); emit toolStateChanged();
-    { QMutexLocker l(&m_imageMutex); m_image = QImage(); m_original = QImage(); m_viewImage = QImage(); m_originalView = QImage(); m_linearImage = QImage(); }
+    { QMutexLocker l(&m_imageMutex); m_image = QImage(); m_plain = QImage(); m_original = QImage(); m_viewImage = QImage(); m_displayImage = QImage(); m_originalView = QImage(); m_linearImage = QImage(); }
     rebuildScope(); requestRawClipping();
     setRetouchPreviewScale(-1);
     m_originalRequested = false; ++m_originalGeneration;
@@ -114,7 +124,11 @@ void EngineService::load(const QString &path, int variant) {
     if (!m_lensProfile.isEmpty()) { m_lensProfile.clear(); emit lensProfileChanged(); }
     if (!m_cameraProfileState.isEmpty()) { m_cameraProfileState.clear(); emit cameraProfileStateChanged(); }
     if (!m_lensCandidates.isEmpty()) { m_lensCandidates.clear(); emit lensCandidatesChanged(); }
-    emit imageChanged(); paramsTouched(); emit historyChanged(); emit renderedChanged(); emit localsChanged(); emit activeLocalChanged(); emit activeShapeChanged();
+    emit imageChanged();
+    // The tools keep the last photo's rows until these are read, a moment
+    // later: emptied here, every slider was taken down and built again.
+    if (!m_ready || path.isEmpty()) paramsTouched();
+    emit historyChanged(); emit renderedChanged(); emit localsChanged(); emit activeLocalChanged(); emit activeShapeChanged();
     rebuildMask();
     if (!m_ready || path.isEmpty()) return;
     ++m_pending; setBusy(true);
@@ -386,6 +400,20 @@ QString EngineService::renderSource() const {
         + (m_scopeMode == 4 ? QStringLiteral("&scope=false") : QString());
 }
 
+QImage EngineService::displayCopy() {
+    const int revision = DisplayColour::instance().revision();
+    QImage view;
+    {
+        QMutexLocker l(&m_imageMutex);
+        if (m_displayRevision == revision && !m_displayImage.isNull()) return m_displayImage;
+        view = m_viewImage;
+    }
+    const QImage display = DisplayColour::instance().convert(view);
+    QMutexLocker l(&m_imageMutex);
+    if (view.cacheKey() == m_viewImage.cacheKey()) { m_displayImage = display; m_displayRevision = revision; }
+    return display;
+}
+
 QImage EngineImageProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize) {
     Q_UNUSED(id) Q_UNUSED(requestedSize)
     if(id.startsWith("_match/")) {
@@ -423,9 +451,9 @@ QImage EngineImageProvider::requestImage(const QString &id, QSize *size, const Q
         const QImage img=m_svc->retouchPreviewCopy();if(size)*size=img.size();return DisplayColour::instance().convert(img);
     }
     if (id.contains(QLatin1String("scope=false"))) { const QImage img = m_svc->falseColourView(); if (size) *size = img.size(); return img; }
-    const QImage img = m_svc->viewCopy();
+    const QImage img = m_svc->displayCopy();
     if (size) *size = img.size();
-    return DisplayColour::instance().convert(img);
+    return img;
 }
 
 void EngineService::setScopeMode(int mode) {
@@ -837,20 +865,21 @@ void EngineService::requestRender(bool preserveDetails) {
     if (m_imgid < 0 || !m_ready) return;
     invalidatePreview(preserveDetails);
     const int gen = m_generation.load();
-    ++m_pending; setBusy(true);
     // Keep a viewport-sized base while visible native tiles provide sharp
     // pixels at higher zoom. A 100% edit must not first render the entire
     // photo at 4096 pixels just to cover the area outside the viewport.
-    int w = m_viewW, h = m_viewH;
+    int w = 0, h = 0;
     // Keep the moving picture inexpensive on large displays. Release restores
     // the normal fitted resolution, followed by native tiles. Exports never
     // use this path, and the full-quality preview preference is respected.
     const bool interactive = previewEditing() && m_reducedPreviews.load();
     const int cap = interactive ? 1024 : 4096;
-    if (interactive && qMax(w, h) > cap) m_interactivePreviewSized = true;
-    if (qMax(w, h) > cap) { const double s = double(cap) / qMax(w, h); w = int(w * s); h = int(h * s); }
+    if (interactive && qMax(m_viewW, m_viewH) > cap) m_interactivePreviewSized = true;
+    viewDimensions(cap, &w, &h);
     QMetaObject::invokeMethod(m_worker, "render", Qt::QueuedConnection,
-                              Q_ARG(int, m_imgid), Q_ARG(int, w), Q_ARG(int, h), Q_ARG(int, gen), Q_ARG(bool, m_cropMode));
+                              Q_ARG(int, m_imgid), Q_ARG(int, w), Q_ARG(int, h), Q_ARG(int, gen), Q_ARG(bool, m_cropMode), Q_ARG(bool, interactive));
+    // After handing it over: everything that watches `busy` reacts first.
+    ++m_pending; setBusy(true);
 }
 
 void EngineService::whiteBalanceAsShot() {
@@ -1147,9 +1176,9 @@ void EngineService::setParam(const QString &op, const QString &field, double val
     QMetaObject::invokeMethod(m_worker, "setParam", Qt::QueuedConnection,
                               Q_ARG(int, m_imgid), Q_ARG(QString, op), Q_ARG(QString, field), Q_ARG(double, value));
     if (parked) QMetaObject::invokeMethod(m_worker, "setEnabled", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(QString, op), Q_ARG(bool, false));
-    refresh();
     requestRender(op != QLatin1String("ashift") && op != QLatin1String("lens")
                   && op != QLatin1String("crop") && op != QLatin1String("flip") && op != QLatin1String("clipping"));
+    refresh();
 }
 
 void EngineService::setParamString(const QString &op, const QString &field, const QString &value) {
@@ -1187,12 +1216,14 @@ void EngineService::setPreviewEditing(QObject *owner, bool active) {
         if (previewEditing()) return;
         ColourPipeline::instance().setPrimaryGradeInteractive(this, false);
         clearRetainedDetails();
-        const bool finalRender = m_interactivePreviewSized || m_previewParamsDeferred;
-        if (m_previewParamsDeferred) refresh();
+        const bool finalRender = m_interactivePreviewSized || m_previewParamsDeferred || m_dirty;
+        const bool read = m_previewParamsDeferred;
+        // The picture first; the controls already show what was asked.
         if (finalRender) {
             m_interactivePreviewSized = false;
             requestRender();
         }
+        if (read) refresh();
         rebuildDetails();
     }
 }
@@ -1456,6 +1487,26 @@ void EngineService::addPenPath(const QVariantList &nodes, double feather, bool n
 QObject *EngineService::ai() const { return m_ai; }
 QObject *EngineService::denoise() const { return m_denoise; }
 QObject *EngineService::imageMatch() const { return m_imageMatch; }
+void EngineService::viewDimensions(int cap, int *w, int *h) const {
+    *w = m_viewW; *h = m_viewH;
+    const int longest = qMax(*w, *h);
+    if (longest > cap) { const double s = double(cap) / longest; *w = int(*w * s); *h = int(*h * s); }
+}
+
+void EngineService::prepareAhead(const QVariantList &photos) {
+    m_ahead = photos;
+    if (!m_ahead.isEmpty() && !m_busy) m_aheadTimer.start();
+}
+
+void EngineService::prepareNextAhead() {
+    if (m_ahead.isEmpty() || m_imgid < 0 || !m_ready || m_busy || previewEditing() || m_cropMode || m_viewW <= 0 || m_viewH <= 0) return;
+    const QVariantMap photo = m_ahead.first().toMap();
+    int w = 0, h = 0;
+    viewDimensions(4096, &w, &h);
+    QMetaObject::invokeMethod(m_worker, "prepareAhead", Qt::QueuedConnection, Q_ARG(QString, photo.value(QStringLiteral("path")).toString()),
+                              Q_ARG(int, photo.value(QStringLiteral("variant")).toInt()), Q_ARG(int, w), Q_ARG(int, h), Q_ARG(int, m_generation.load()));
+}
+
 void EngineService::requestImageMatch(int ticket,const QString &action,const QVariantMap &data,const std::shared_ptr<std::atomic<int>> &cancel) {
     if(!m_ready) {emit imageMatchReady(ticket,action,{},tr("Wait for the processing engine."));return;}
     ++m_fileOperations;

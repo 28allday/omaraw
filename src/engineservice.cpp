@@ -6,7 +6,24 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
     m_denoise = new DenoiseService(this);
     m_imageMatch = new ImageMatchService(this);
     connect(&DisplayColour::instance(), &DisplayColour::changed, this, [this] { emit renderedChanged(); emit originalChanged(); emit snapshotChanged(); emit detailChanged(); });
+    connect(qApp, &QCoreApplication::aboutToQuit, this, &EngineService::flushEdited);
+    m_warmTimer.setSingleShot(true); m_warmTimer.setInterval(150);
+    connect(&m_warmTimer, &QTimer::timeout, this, [this] {
+        const int longest = qMax(m_viewW, m_viewH);
+        if (m_imgid < 0 || m_busy || previewEditing() || m_cropMode || !m_reducedPreviews.load() || longest <= 1024) return;
+        m_warmedImage = m_imgid;
+        QMetaObject::invokeMethod(m_worker, "warmInteractive", Qt::QueuedConnection, Q_ARG(int, m_imgid),
+            Q_ARG(int, int(m_viewW * (1024.0 / longest))), Q_ARG(int, int(m_viewH * (1024.0 / longest))), Q_ARG(int, m_generation.load()));
+    });
+    m_aheadTimer.setSingleShot(true); m_aheadTimer.setInterval(350);
+    connect(&m_aheadTimer, &QTimer::timeout, this, &EngineService::prepareNextAhead);
     m_worker = new EngineWorker;
+    connect(m_worker, &EngineWorker::aheadPrepared, this, [this](const QString &path, int variant, bool done) {
+        // One interrupted by an edit is tried again once that has rendered.
+        if (!done) return;
+        m_ahead.removeIf([&](const QVariant &v) { const QVariantMap p = v.toMap(); return p.value(QStringLiteral("path")) == path && p.value(QStringLiteral("variant")).toInt() == variant; });
+        prepareNextAhead();
+    });
     connect(m_worker,&EngineWorker::imageMatchReady,this,[this](int ticket,const QString &action,const QVariantMap &result,const QString &error) {
         --m_fileOperations;
         if((action=="apply" || action=="undo") && result.value("committed").toBool()) {
@@ -215,7 +232,7 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
         // whether it matters, or the busy counter never reaches zero.
         --m_pending;
         if (path != m_path || variant != m_variant) { setBusy(m_pending > 0); return; } // user moved on
-        if (id < 0) { m_openFailed = true; setStatus(tr("Engine could not open %1: %2").arg(QFileInfo(path).fileName(), err)); setBusy(m_pending > 0); return; }
+        if (id < 0) { m_openFailed = true; paramsTouched(); setStatus(tr("Engine could not open %1: %2").arg(QFileInfo(path).fileName(), err)); setBusy(m_pending > 0); return; }
         m_imgid = id;
         m_curveHistogram.clear(); m_curveHistogramSerial = 0; m_curveHistogramInFlight = false;
         emit curveHistogramChanged();
@@ -270,12 +287,13 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
         setBusy(m_pending > 0);
         if (current && (ok || !error.isEmpty())) emit geometryCompleted(operation, ok);
     });
-    connect(m_worker, &EngineWorker::rendered, this, [this](int imgid, int gen, const QImage &img, const QImage &linear, const QImage &plain,
+    connect(m_worker, &EngineWorker::rendered, this, [this](int imgid, int gen, const QImage &display, int displayRevision, const QImage &img, const QImage &linear, const QImage &plain,
                                                             const QImage &encoded, const QImage &measured, int fullWidth, int fullHeight, int ms, int flags) {
         --m_pending;
         if (imgid != m_imgid || gen != m_generation.load()) { setBusy(m_pending > 0); return; }
         m_renderedGeneration = gen;
-        { QMutexLocker l(&m_imageMutex); m_viewImage = img; m_linearImage = linear; m_image = encoded; m_plain = plain; }
+        { QMutexLocker l(&m_imageMutex); m_viewImage = img; m_displayImage = display; m_displayRevision = displayRevision; m_linearImage = linear; m_image = encoded; m_plain = plain; }
+        m_renderFlags = flags;
         ++m_renderSerial;
         m_renderMs = ms;
         // The histogram and scopes describe the picture as it will come out,
@@ -292,6 +310,7 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
             m_fullW = fullWidth; m_fullH = fullHeight;
             emit fullSizeChanged();
         }
+        if (qEnvironmentVariableIsSet("OMARAW_RENDER_SPLIT")) qWarning("shown %lld ms after opening %s", m_sinceLoad.elapsed(), qPrintable(QFileInfo(m_path).fileName()));
         emit renderedChanged();
         rebuildMask();   // the ranges read the render, so it follows every one
         rebuildClipping();
@@ -299,9 +318,13 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
         requestRawClipping();
         requestRetouchPreview();
         setStatus(tr("Rendered %1 × %2 in %3 ms").arg(img.width()).arg(img.height()).arg(ms));
-        if (m_dirty) { m_dirty = false; emit editedRender(m_path, m_variant, plain, flags); }
+        // The thumbnail, catalogue row and sidecar follow once a drag ends:
+        // its release always renders again.
+        if (m_dirty && !previewEditing()) { m_dirty = false; emit editedRender(m_path, m_variant, plain, flags); }
         setBusy(m_pending > 0);
         rebuildDetails();
+        if (m_warmedImage != m_imgid && !previewEditing()) m_warmTimer.start();
+        if (!m_ahead.isEmpty()) m_aheadTimer.start();
     });
     connect(m_worker, &EngineWorker::rawClippingRead, this, [this](int imgid, int gen, int serial, const QImage &image, const QString &status) {
         if (imgid!=m_imgid || gen!=m_generation.load() || serial!=m_rawClippingSerial || !m_rawClippingShown) return;
@@ -404,6 +427,7 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
         if (imgid != m_imgid || op != QLatin1String("rgbcurve")) return;
         m_curveHistogramInFlight = false;
         if (!bins.isEmpty()) { m_curveHistogram = bins; emit curveHistogramChanged(); }
+        else m_curveHistogramSerial = -1;
         // Settings moved on while it was being made: one more, for the latest.
         if (serial != m_paramsSerial) loadCurveHistogram();
     });
