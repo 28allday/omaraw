@@ -1,0 +1,95 @@
+--- a/src/iop/grain.c
++++ b/src/iop/grain.c
+@@ -81,8 +81,18 @@
+   float strength;
+   float midtones_bias;
+   float grain_lut[GRAIN_LUT_SIZE * GRAIN_LUT_SIZE];
++  // OmaRAW: what the table was made for, and the noise of the last picture.
++  // It depends on the place in the photo and the grain size alone, and took
++  // most of the time of every frame while another tool was dragged.
++  gboolean lut_ready;
++  float lut_bias;
++  float *noise;
++  struct { int x, y, width, height, filter; unsigned int hash; double scale, wd, zoom, filtermul; } noise_key;
+ } dt_iop_grain_data_t;
+ 
++// Larger pictures are exports, made once.
++#define GRAIN_NOISE_KEPT (8u * 1024u * 1024u)
++
+ 
+ int legacy_params(dt_iop_module_t *self,
+                   const void *const old_params,
+@@ -457,6 +467,31 @@
+   const double scale = roi_out->scale;	// is only used in double expressions, so avoid conversion
+   const double fib2inv = 1.0 / fib2;
+ 
++  const size_t noise_size = (size_t)roi_out->width * roi_out->height;
++  gboolean noise_known = FALSE;
++  if(noise_size <= GRAIN_NOISE_KEPT)
++  {
++    noise_known = data->noise && data->noise_key.x == roi_out->x && data->noise_key.y == roi_out->y
++      && data->noise_key.width == roi_out->width && data->noise_key.height == roi_out->height
++      && data->noise_key.filter == filter && data->noise_key.hash == hash && data->noise_key.scale == scale
++      && data->noise_key.wd == wd && data->noise_key.zoom == zoom && data->noise_key.filtermul == filtermul;
++    if(!noise_known)
++    {
++      dt_free_align(data->noise);
++      data->noise = dt_alloc_align_float(noise_size);
++      data->noise_key.x = roi_out->x; data->noise_key.y = roi_out->y;
++      data->noise_key.width = roi_out->width; data->noise_key.height = roi_out->height;
++      data->noise_key.filter = filter; data->noise_key.hash = hash; data->noise_key.scale = scale;
++      data->noise_key.wd = wd; data->noise_key.zoom = zoom; data->noise_key.filtermul = filtermul;
++    }
++  }
++  else
++  {
++    dt_free_align(data->noise);
++    data->noise = NULL;
++  }
++  float *const kept = data->noise;
++
+   DT_OMP_FOR()
+   for(int j = 0; j < roi_out->height; j++)
+   {
+@@ -474,7 +509,12 @@
+       // x: normalized to shorter side of image, so with pixel aspect = 1.
+       const double x = wx / wd;
+       float noise = 0.0;
+-      if(filter)
++      const size_t at = (size_t)roi_out->width * j + i;
++      if(noise_known)
++      {
++        noise = kept[at];
++      }
++      else if(filter)
+       {
+         // if zoomed out a lot, use rank-1 lattice downsampling
+         for(int l = 0; l < fib2; l++)
+@@ -489,6 +529,7 @@
+       {
+         noise = _simplex_2d_noise(x + hash, y, zoom);
+       }
++      if(kept && !noise_known) kept[at] = noise;
+ 
+       out[0] = in[0] + dt_lut_lookup_2d_1c(data->grain_lut, (noise * strength) * GRAIN_LIGHTNESS_STRENGTH_SCALE, in[0] / 100.0f);
+       out[1] = in[1];
+@@ -511,7 +552,9 @@
+   d->strength = p->strength;
+   d->midtones_bias = p->midtones_bias;
+ 
+-  evaluate_grain_lut(d->grain_lut, d->midtones_bias);
++  if(!d->lut_ready || d->lut_bias != d->midtones_bias) evaluate_grain_lut(d->grain_lut, d->midtones_bias);
++  d->lut_ready = TRUE;
++  d->lut_bias = d->midtones_bias;
+ }
+ 
+ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+@@ -521,6 +564,8 @@
+ 
+ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+ {
++  dt_iop_grain_data_t *d = piece->data;
++  if(d) dt_free_align(d->noise);
+   free(piece->data);
+   piece->data = NULL;
+ }
