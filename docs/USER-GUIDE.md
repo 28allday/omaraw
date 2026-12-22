@@ -315,6 +315,11 @@ One photo can belong to several albums; adding it does not move or copy its file
 
 Right-click an album to add or remove the selection, rename or delete it, or make a New Album Inside it. Albums nest; the sidebar folds each branch. With an album as the source, Sort offers Custom Order: drag a card where it belongs, and Set as Album Cover puts a photo on the album's row.
 
+Drag an album in the sidebar to change its place: a line shows where it will
+go, and a frame means it goes inside that album. Waiting on a folded album
+opens it. An album's number, and its photos when you click it, include the
+albums inside; a photo that is in several of them counts once.
+
 ### Smart albums
 
 Press + beside the heading and build rules: stars, flag, label, keyword, file name, camera, lens, format, edited or not, a date range, stack tops or **Auto tag**, matching all or any rule. Auto tag can match a detected subject or a subject group. The count is live. Right-click to edit or delete.

@@ -74,7 +74,7 @@ QString Backend::whereFor(const QString &kind, int id, const QString &text, int 
                             " WHERE child.path=parent.path OR substr(child.path,1,length(parent.path)+1)=parent.path || '/')");
         binds << id;
     } else if (kind == QLatin1String("album") || kind == QLatin1String("quick")) {
-        w << QStringLiteral("id IN (SELECT asset_id FROM album_assets WHERE album_id=?)");
+        w << Catalog::albumTreeWhere();
         binds << id;
     } else if (kind == QLatin1String("smart")) {
         w << QStringLiteral("id IN (SELECT id FROM assets WHERE (SELECT smart_rule FROM albums WHERE id=?) IS NOT NULL)");
@@ -167,7 +167,7 @@ void Backend::refresh(bool preservePosition) {
     }
     QString order = orderFor(m_sortKey, m_sortDescending);
     if (m_sortKey == QLatin1String("custom") && m_sourceKind == QLatin1String("album") && m_sourceId)
-        order = QStringLiteral("(SELECT position FROM album_assets aa WHERE aa.album_id=%1 AND aa.asset_id=assets.id)%2, id").arg(m_sourceId).arg(m_sortDescending ? QStringLiteral(" DESC") : QString());
+        order = QStringLiteral("(SELECT position FROM album_assets aa WHERE aa.album_id=%1 AND aa.asset_id=assets.id)%2 NULLS LAST, id").arg(m_sourceId).arg(m_sortDescending ? QStringLiteral(" DESC") : QString());
     QVector<int> ids = m_catalog.assetIds(where, binds, order);
     if (m_aiFocusId && m_catalog.asset(m_aiFocusId).id && !ids.contains(m_aiFocusId))
         ids.prepend(m_aiFocusId);
@@ -368,6 +368,14 @@ bool Backend::moveInAlbumTo(int id, int row) {
 bool Backend::setAlbumParent(int id, int parentId) {
     if (!m_catalog.setAlbumParent(id, parentId)) { setStatus(tr("Could not move the album: %1").arg(m_catalog.lastError())); return false; }
     emit catalogChanged();
+    return true;
+}
+
+bool Backend::moveAlbum(int id, int parentId, int beforeId) {
+    if (!m_catalog.moveAlbum(id, parentId, beforeId)) { setStatus(tr("Could not move the album: %1").arg(m_catalog.lastError())); return false; }
+    emit catalogChanged();
+    // The album on show may have gained or lost the photos of the one moved.
+    if (m_sourceKind == QLatin1String("album")) refresh();
     return true;
 }
 
