@@ -1029,13 +1029,31 @@ QStringList Catalog::allKeywords() const {
     return out;
 }
 
+QString Catalog::albumTreeWhere() {
+    return QStringLiteral("id IN (SELECT asset_id FROM album_assets WHERE album_id IN (WITH RECURSIVE tree(album) AS"
+                          " (VALUES(?) UNION SELECT a.id FROM albums a JOIN tree ON a.parent_id=tree.album WHERE a.smart_rule IS NULL)"
+                          " SELECT album FROM tree))");
+}
+
+// Albums go by name until someone puts them in an order; from then on a new
+// one joins at the end.
+static int lastAlbumPlace(const QSqlDatabase &db, int parentId, int except) {
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT COALESCE(MAX(sort),0) FROM albums WHERE smart_rule IS NULL AND COALESCE(parent_id,0)=? AND id<>?"));
+    q.addBindValue(qMax(0, parentId)); q.addBindValue(except);
+    const int last = q.exec() && q.next() ? q.value(0).toInt() : 0;
+    return last > 0 ? last + 1 : 0;
+}
+
 int Catalog::createAlbum(const QString &name, const QString &smartRule, const QString &smartJson, int parentId) {
+    const int place = smartRule.isEmpty() ? lastAlbumPlace(m_db, parentId, 0) : 0;
     QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("INSERT INTO albums(name, smart_rule, smart_json, parent_id) VALUES(?,?,?,?)"));
+    q.prepare(QStringLiteral("INSERT INTO albums(name, smart_rule, smart_json, parent_id, sort) VALUES(?,?,?,?,?)"));
     q.addBindValue(name);
     q.addBindValue(smartRule.isEmpty() ? QVariant() : QVariant(smartRule));
     q.addBindValue(smartJson.isEmpty() ? QVariant() : QVariant(smartJson));
     q.addBindValue(parentId > 0 ? QVariant(parentId) : QVariant());
+    q.addBindValue(place);
     if (!q.exec()) { m_error = q.lastError().text(); return 0; }
     return q.lastInsertId().toInt();
 }
@@ -1052,11 +1070,38 @@ bool Catalog::setAlbumParent(int id, int parentId) {
         if (p == id) { m_error = QStringLiteral("an album cannot go inside its own child"); return false; }
     }
     QSqlQuery q(m_db);
-    q.prepare(QStringLiteral("UPDATE albums SET parent_id=? WHERE id=?"));
+    q.prepare(QStringLiteral("UPDATE albums SET parent_id=?, sort=? WHERE id=?"));
     q.addBindValue(parentId > 0 ? QVariant(parentId) : QVariant());
+    q.addBindValue(lastAlbumPlace(m_db, parentId, id));
     q.addBindValue(id);
     if (!q.exec()) { m_error = q.lastError().text(); return false; }
     return q.numRowsAffected() > 0;
+}
+
+bool Catalog::moveAlbum(int id, int parentId, int beforeId) {
+    parentId = qMax(0, parentId);
+    if (id == beforeId) return false;
+    if (!m_db.transaction()) { m_error = m_db.lastError().text(); return false; }
+    const auto fail = [&] { m_db.rollback(); return false; };
+    if (!setAlbumParent(id, parentId)) return fail();
+    QSqlQuery q(m_db);
+    // An album whose parent is gone is shown at the top level, so it counts there.
+    q.prepare(QStringLiteral("SELECT id FROM albums a WHERE smart_rule IS NULL AND id<>? AND"
+                             " COALESCE((SELECT p.id FROM albums p WHERE p.id=a.parent_id AND p.smart_rule IS NULL),0)=?"
+                             " ORDER BY sort, name COLLATE NOCASE"));
+    q.addBindValue(id); q.addBindValue(parentId);
+    if (!q.exec()) { m_error = q.lastError().text(); return fail(); }
+    QVector<int> order;
+    while (q.next()) order << q.value(0).toInt();
+    const int at = beforeId > 0 ? order.indexOf(beforeId) : -1;
+    order.insert(at < 0 ? order.size() : at, id);
+    for (int i = 0; i < order.size(); ++i) {
+        q.prepare(QStringLiteral("UPDATE albums SET sort=? WHERE id=?"));
+        q.addBindValue(i + 1); q.addBindValue(order[i]);
+        if (!q.exec()) { m_error = q.lastError().text(); return fail(); }
+    }
+    if (!m_db.commit()) { m_error = m_db.lastError().text(); return fail(); }
+    return true;
 }
 
 bool Catalog::setAlbumCover(int id, int assetId) {
@@ -1132,10 +1177,10 @@ QVariantList Catalog::albums(bool smart) const {
         row[QStringLiteral("parent")] = q.value(4).toInt();
         row[QStringLiteral("cover")] = q.value(5).toInt();
         row[QStringLiteral("count")] = smart ? count(rule)
-            : count(QStringLiteral("id IN (SELECT asset_id FROM album_assets WHERE album_id=?)"), {id});
+            : count(albumTreeWhere(), {id});
         rows << row;
     }
-    // Parents first, each one's children right beneath it, by name at every level.
+    // Parents first, each one's children right beneath it.
     QSet<int> ids;
     for (const QVariantMap &r : rows) ids.insert(r.value(QStringLiteral("id")).toInt());
     std::function<void(int, int)> walk = [&](int parent, int depth) {

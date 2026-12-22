@@ -214,9 +214,14 @@ public:
 
     // Albums (plain; smart albums are stored rules)
     int createAlbum(const QString &name, const QString &smartRule = QString(), const QString &smartJson = QString(), int parentId = 0);
-    // rows: id, name, rule, json, count, parent, depth — parents first, children beneath, each level by name
+    // rows: id, name, rule, json, count, parent, depth — count takes in the albums
+    // inside. Parents first, children beneath, each level in its own order, then by name
     QVariantList albums(bool smart) const;
     bool setAlbumParent(int id, int parentId);   // 0 = top level; refuses a cycle
+    // To a place among the albums inside `parentId`: before one of them, or last (0).
+    bool moveAlbum(int id, int parentId, int beforeId);
+    // The photos of one album (bound) and of every album inside it.
+    static QString albumTreeWhere();
     bool setAlbumCover(int id, int assetId);     // 0 = none
     // Custom order inside an album: positions renumbered 0..n-1 in the given
     // order; moveInAlbum shifts one member by `delta` places.

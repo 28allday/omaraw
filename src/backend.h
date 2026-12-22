@@ -349,6 +349,7 @@ public:
     Q_INVOKABLE bool removeFolder(int folderId);
     Q_INVOKABLE int createAlbum(const QString &name, int parentId = 0);
     Q_INVOKABLE bool setAlbumParent(int id, int parentId);
+    Q_INVOKABLE bool moveAlbum(int id, int parentId, int beforeId);   // before 0 = last
     // An export finished for this file: the catalog's Recently Exported follows.
     Q_INVOKABLE void markExported(const QString &path, int variant);
     // Colour labels can carry names ("Client", "Print"): {colour: name}; a missing one is the colour word.

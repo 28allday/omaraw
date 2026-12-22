@@ -8,6 +8,11 @@ Nested destinations show their parent names, such as **Travel / Italy**.
 **New Album from Selection…** creates an album containing the selected photos.
 One photo can belong to several albums; adding it does not move or copy its file.
 
+Drag an album in the sidebar to change its place: a line shows where it will
+go, and a frame means it goes inside that album. Waiting on a folded album
+opens it. An album's number, and its photos when you click it, include the
+albums inside; a photo that is in several of them counts once.
+
 Right-click an album to add or remove the selection, rename or delete it, or make a New Album Inside it. Albums nest; the sidebar folds each branch. With an album as the source, Sort offers Custom Order: drag a card where it belongs, and Set as Album Cover puts a photo on the album's row.
 
 ## Smart albums

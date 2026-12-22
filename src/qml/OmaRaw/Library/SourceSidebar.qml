@@ -47,6 +47,73 @@ Rectangle {
         }
         return false
     }
+    // An album being dragged: above or below another one puts it there, onto
+    // its middle puts it inside, under the last one makes it the last.
+    property var dragged: null
+    property point dragPoint: Qt.point(0, 0)
+    property var drop: null       // {parent, before, row, edge}
+    function insideDragged(a) {
+        for (let guard = 0; a && guard < 32; ++guard) {
+            if (a.id === dragged.id) return true
+            const up = a.parent
+            a = up ? albums.find(o => o.id === up) : null
+        }
+        return false
+    }
+    function siblingAfter(a) {
+        const at = albums.findIndex(o => o.id === a.id)
+        for (let i = at + 1; i < albums.length && albums[i].depth >= a.depth; ++i)
+            if (albums[i].depth === a.depth && albums[i].id !== dragged.id) return albums[i].id
+        return 0
+    }
+    function dropTarget() {
+        let last = null
+        for (let i = 0; i < albumRows.count; ++i) {
+            const row = albumRows.itemAt(i)
+            if (!row || !row.visible) continue
+            last = row
+            const at = row.mapFromItem(root, dragPoint.x, dragPoint.y).y
+            if (at < 0 || at >= row.height) continue
+            const a = row.modelData, parent = a.depth > 0 ? a.parent : 0
+            if (insideDragged(a)) return null
+            if (at < row.height * 0.3) return { parent: parent, before: a.id, row: row, edge: "top" }
+            if (at < row.height * 0.7) return { parent: a.id, before: 0, row: row, edge: "" }
+            // Under an open album is where its first one goes.
+            const first = row.expandable && row.expanded ? albums.find(o => o.parent === a.id && o.id !== dragged.id) : null
+            return first ? { parent: a.id, before: first.id, row: row, edge: "bottom" }
+                         : { parent: parent, before: siblingAfter(a), row: row, edge: "bottom" }
+        }
+        if (!last) return null
+        const below = last.mapFromItem(root, dragPoint.x, dragPoint.y).y - last.height
+        return below >= 0 && below < Theme.hRow ? { parent: 0, before: 0, row: last, edge: "bottom" } : null
+    }
+    function dragAlbum(album, point) {
+        dragged = album; dragPoint = point; drop = dropTarget()
+        const over = drop && drop.edge === "" && drop.row.expandable && !drop.row.expanded ? drop.row.modelData.id : 0
+        if (over !== unfold.album) { unfold.album = over; unfold.restart() }
+    }
+    function finishAlbumDrag() {
+        const moved = dragged, to = drop
+        dragged = null; drop = null; unfold.album = 0
+        if (moved && to) backend.moveAlbum(moved.id, to.parent, to.before)
+    }
+    // Near the top or bottom of the sidebar, a drag scrolls it.
+    function scrollAtEdge(y) {
+        const view = scroll.contentItem, edge = Theme.hRow
+        const delta = y < edge ? -Theme.s2 : y > height - edge ? Theme.s2 : 0
+        if (delta) view.contentY = Math.max(0, Math.min(Math.max(0, view.contentHeight - view.height), view.contentY + delta))
+    }
+    Timer {
+        interval: 16; repeat: true; running: root.dragged !== null
+        onTriggered: { root.scrollAtEdge(root.dragPoint.y); root.dragAlbum(root.dragged, root.dragPoint) }
+    }
+    // Waiting on a folded album opens it.
+    Timer {
+        id: unfold
+        property int album: 0
+        interval: 700
+        onTriggered: if (album && root.dragged) root.collapsed = Object.assign({}, root.collapsed, { ["al:" + album]: false })
+    }
     Component.onCompleted: reload()
     // Folder actions: relink a moved folder, rescan every folder.
     property var menuFolder: ({})
@@ -211,6 +278,7 @@ Rectangle {
     }
 
     C.ScrollView {
+        id: scroll
         anchors.fill: parent
         anchors.rightMargin: Theme.hairline
         clip: true
@@ -306,9 +374,30 @@ Rectangle {
                 ]
             }
             Repeater {
+                id: albumRows
                 model: root.albums
                 SourceRow {
+                    id: albumRow
                     required property var modelData
+                    readonly property var dropHere: root.drop && root.drop.row === albumRow ? root.drop : null
+                    opacity: root.dragged && root.dragged.id === modelData.id ? 0.4 : 1
+                    DragHandler {
+                        target: null
+                        dragThreshold: 8
+                        onActiveChanged: if (active) root.dragAlbum(albumRow.modelData, albumRow.mapToItem(root, centroid.position)); else root.finishAlbumDrag()
+                        onCentroidChanged: if (active) root.dragAlbum(albumRow.modelData, albumRow.mapToItem(root, centroid.position))
+                        onCanceled: { root.drop = null; root.dragged = null }
+                    }
+                    Rectangle {
+                        visible: albumRow.dropHere !== null
+                        readonly property bool inside: albumRow.dropHere !== null && albumRow.dropHere.edge === ""
+                        x: inside ? 0 : Theme.s3 + albumRow.depth * Theme.s4
+                        y: inside || !albumRow.dropHere || albumRow.dropHere.edge === "top" ? 0 : parent.height - height
+                        width: parent.width - x; height: inside ? parent.height : 2
+                        radius: inside ? Theme.rControl : 1
+                        color: inside ? "transparent" : Theme.accent
+                        border.width: inside ? Theme.selectionRing : 0; border.color: Theme.accent
+                    }
                     visible: !root.albumHidden(modelData)
                     height: visible ? Theme.hRow : 0
                     iconName: "book-image"
@@ -441,6 +530,19 @@ Rectangle {
                 font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
             }
             Item { width: 1; height: Theme.s5 }
+        }
+    }
+    // The album's name goes along with the pointer.
+    Rectangle {
+        visible: root.dragged !== null
+        x: root.dragPoint.x + Theme.s3; y: root.dragPoint.y - height / 2
+        width: ghostName.width + Theme.s3 * 2; height: Theme.hRow; radius: Theme.rControl
+        color: Theme.panelRaised; border.width: Theme.hairline; border.color: Theme.accent; opacity: 0.94
+        Text {
+            id: ghostName
+            anchors.centerIn: parent
+            text: root.dragged ? root.dragged.name : ""; textFormat: Text.PlainText
+            font.family: Theme.fontFamily; font.pixelSize: Theme.fsControl; color: Theme.textPrimary
         }
     }
 }
