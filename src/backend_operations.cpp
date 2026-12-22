@@ -363,8 +363,8 @@ QVariantList Backend::builtinPresets() {
         mono << pv("omarawgrade", field, 0.0);
     mono << QVariantMap{{"op", "monochrome"}, {"enabled", true}};
     out << row(-4, tr("Monochrome"), mono);
-    out << row(-5, tr("Warm"), {pv("channelmixerrgb", "temperature", 4300.0)});
-    out << row(-6, tr("Cool"), {pv("channelmixerrgb", "temperature", 6800.0)});
+    out << row(-5, tr("Warm"), {pv("channelmixerrgb", "temperature", 6800.0)});
+    out << row(-6, tr("Cool"), {pv("channelmixerrgb", "temperature", 4300.0)});
     out << row(-7, tr("Film grain"), {pv("grain", "strength", 35.0), pv("sigmoid", "contrast_skewness", -0.1)});
     // Split tone uses the same editable Lift/Gain wheels as Primary correction.
     out << row(-8, tr("Split tone"), {pv("omarawgrade", "lift_H", 220.0), pv("omarawgrade", "lift_C", 0.04), pv("omarawgrade", "lift_Y", 0),
