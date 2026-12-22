@@ -81,6 +81,7 @@ SOURCES += src/aiservice.cpp
 include(engine.pri)
 
 include(colour.pri)
+HEADERS += src/pointcurve.h
 HEADERS += src/imagematchmath.h src/imagematch.h src/imagematchservice.h
 SOURCES += src/imagematch.cpp src/imagematchservice.cpp
 HEADERS += src/exportstate.h

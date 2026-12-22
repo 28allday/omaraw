@@ -404,7 +404,7 @@ public slots:
         QVariantList values;
         for (const auto &value : given) {
             const auto row = denoiseValue(value);
-            if (colourOps.contains(row.value("op").toString()) || row.value("curveset").toBool()
+            if (colourOps.contains(row.value("op").toString()) || row.value("curveset").toBool() || row.value("lumacurveset").toBool()
                 || row.value("tonecurveset").toBool() || row.value("zoneset").toBool()) values << row;
         }
         const auto errors = connect(this, &EngineWorker::failed, this,
@@ -673,7 +673,8 @@ public slots:
     // so the nodes sit on the tones they act on. The point curve's axis is
     // scene light on a lightness scale — L*/100, mid grey (18%) at 0.5, the
     // engine's "compensate middle grey" — and light past white piles up at
-    // the right-hand end, as it does going into the curve.
+    // the right-hand end, as it does going into the curve. The Luma curve's
+    // axis is display values.
     void inputHistogram(int imgid, const QString &op, int serial) {
 #ifdef OMARAW_ENGINE
         float *buf = nullptr; int rw = 0, rh = 0;
@@ -683,8 +684,10 @@ public slots:
             return;
         }
         const QImage img = takeLinear(buf, rw, rh);
-        const auto axis = [](float y) {
+        const bool display = op == QLatin1String("omarawcurve");
+        const auto axis = [display](float y) {
             if (!(y > 0.f)) return 0;
+            if (display) return std::clamp(int((y <= .0031308f ? 12.92f * y : 1.055f * std::pow(y, 1.f / 2.4f) - .055f) * 64.f), 0, 63);
             const float f = y > 0.008856f ? std::cbrt(y) : 7.787f * y + 16.f / 116.f;
             return std::clamp(int((116.f * f - 16.f) / 100.f * 64.f), 0, 63); };   // 64 bins, as Backend::histogramOf
         QVector<int> bins[3] = {QVector<int>(64, 0), QVector<int>(64, 0), QVector<int>(64, 0)};
@@ -1163,10 +1166,26 @@ public slots:
         }
         out[QStringLiteral("found")] = true;
         out[QStringLiteral("channels")] = channels;
+        out[QStringLiteral("luma")] = readLumaCurve(imgid);
 #else
         Q_UNUSED(imgid)
 #endif
         return out;
+    }
+    QVariantMap readLumaCurve(int imgid) {
+#ifdef OMARAW_ENGINE
+        oma_curve_info ci;
+        if (oma_engine_luma_curve_get(imgid, &ci) != 0 || !ci.found) return {};
+        QVariantList xs, ys, samples;
+        for (int i = 0; i < ci.count; ++i) { xs << double(ci.x[i]); ys << double(ci.y[i]); }
+        float y[65];
+        if (oma_engine_luma_curve_sample(imgid, y, 65) == 0) for (float v : y) samples << double(v);
+        return {{QStringLiteral("found"), true}, {QStringLiteral("enabled"), ci.enabled != 0}, {QStringLiteral("type"), ci.type},
+                {QStringLiteral("xs"), xs}, {QStringLiteral("ys"), ys}, {QStringLiteral("samples"), samples}};
+#else
+        Q_UNUSED(imgid)
+        return {};
+#endif
     }
     // Band value from a channel's nodes: linear between the two nodes around
     // the band's hue, periodic in hue. Exact when the panel wrote them.
@@ -1312,6 +1331,23 @@ public slots:
         Q_UNUSED(imgid) Q_UNUSED(linked)
 #endif
     }
+    // which: as EngineService::pointCurveNames().
+    void setPointCurve(int imgid, int which, const QVariantList &xs, const QVariantList &ys, int type) {
+#ifdef OMARAW_ENGINE
+        if (!writePointCurve(imgid, which, xs, ys, type)) emit failed(QString::fromUtf8(oma_engine_error()));
+        emit curveRead(imgid, readCurve(imgid));
+#else
+        Q_UNUSED(imgid) Q_UNUSED(which) Q_UNUSED(xs) Q_UNUSED(ys) Q_UNUSED(type)
+#endif
+    }
+#ifdef OMARAW_ENGINE
+    static bool writePointCurve(int imgid, int which, const QVariantList &xs, const QVariantList &ys, int type) {
+        float x[OMA_CURVE_MAX], y[OMA_CURVE_MAX];
+        const int n = qMin(int(qMin(xs.size(), ys.size())), int(OMA_CURVE_MAX));
+        for (int i = 0; i < n; ++i) { x[i] = float(xs[i].toDouble()); y[i] = float(ys[i].toDouble()); }
+        return (which == 0 ? oma_engine_luma_curve_set(imgid, x, y, n) : oma_engine_curve_draw(imgid, which - 1, x, y, n, type)) == 0;
+    }
+#endif
     void addSpot(int imgid, int algorithm, double cx, double cy, double radius, double border, double sx, double sy) {
 #ifdef OMARAW_ENGINE
         float xy[4]={float(cx),float(cy),float(sx),float(sy)};
@@ -2186,6 +2222,16 @@ public slots:
             if (m.contains(QStringLiteral("enabled")) && !m.value(QStringLiteral("enabled")).toBool()) oma_engine_module_set_enabled(imgid, "rgbcurve", 0);
             emit curveRead(imgid, readCurve(imgid));
         }
+        // A lumacurveset row replaces the Luma curve. Rows saved before it
+        // existed have none and leave it alone.
+        for (const QVariant &v : values) {
+            const QVariantMap m = v.toMap();
+            if (!m.value(QStringLiteral("lumacurveset")).toBool()) continue;
+            if (!writePointCurve(imgid, 0, m.value(QStringLiteral("xs")).toList(), m.value(QStringLiteral("ys")).toList(), 0))
+                emit failed(QString::fromUtf8(oma_engine_error()));
+            if (m.contains(QStringLiteral("enabled")) && !m.value(QStringLiteral("enabled")).toBool()) oma_engine_module_set_enabled(imgid, "omarawcurve", 0);
+            emit curveRead(imgid, readCurve(imgid));
+        }
         // A tonecurveset row replaces the parametric curve wholesale.
         for (const QVariant &v : values) {
             const QVariantMap m = v.toMap();
@@ -2249,7 +2295,7 @@ public slots:
         QHash<QString, bool> enabledStates;
         for (const QVariant &v : values) {
             const QVariantMap m = v.toMap();
-            if (m.value(QStringLiteral("local")).toBool() || m.value(QStringLiteral("localset")).toBool() || m.value(QStringLiteral("spotset")).toBool() || m.value(QStringLiteral("curveset")).toBool() || m.value(QStringLiteral("zoneset")).toBool() || m.value(QStringLiteral("tonecurveset")).toBool()) continue;
+            if (m.value(QStringLiteral("local")).toBool() || m.value(QStringLiteral("localset")).toBool() || m.value(QStringLiteral("spotset")).toBool() || m.value(QStringLiteral("curveset")).toBool() || m.value(QStringLiteral("lumacurveset")).toBool() || m.value(QStringLiteral("zoneset")).toBool() || m.value(QStringLiteral("tonecurveset")).toBool()) continue;
             const QString op = m.value(QStringLiteral("op")).toString(), field = m.value(QStringLiteral("field")).toString();
             if (op.isEmpty()) continue;
             if (m.contains(QStringLiteral("enabled"))) {

@@ -220,6 +220,16 @@ int oma_engine_curve_set_linked(int imgid, int linked);
 // Samples the channel's curve at `res` evenly spaced x in [0,1] with the
 // module's own spline, y clamped to 0..1. 0 on ok.
 int oma_engine_curve_sample(int imgid, int channel, float *y, int res);
+// Draws one of the panel's curves: 0 RGB, 1 red, 2 green, 3 blue. The module
+// holds either one RGB curve or three separate ones, so RGB replaces the
+// three, and the first of the three splits RGB into them. One history item.
+int oma_engine_curve_draw(int imgid, int which, const float *x, const float *y, int count, int type);
+// The Luma curve (omarawcurve) over the finished picture: 2..20 nodes on
+// display values 0..1. set enables the module and records a history item;
+// sample gives `res` evenly spaced values.
+int oma_engine_luma_curve_get(int imgid, oma_curve_info *info);
+int oma_engine_luma_curve_set(int imgid, const float *x, const float *y, int count);
+int oma_engine_luma_curve_sample(int imgid, float *y, int res);
 // Colour zones (colorzones, selecting by Lab hue): three curves over hue,
 // channel 0 lightness (y 0.5 neutral, ±0.25 = ±1 EV), 1 chroma (y 0.5
 // neutral, 0 grey, 1 double), 2 hue (y − 0.5 turns of shift). Up to 20

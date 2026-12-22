@@ -389,6 +389,24 @@ int oma_engine_curve_set(int imgid, int channel, const float *x, const float *y,
     return 0;
 }
 
+int oma_engine_curve_draw(int imgid, int which, const float *x, const float *y, int count, int type) {
+    oma_curve_fields cf;
+    if (curve_fields(imgid, &cf)) return -1;
+    if (which < 0 || which > OMA_CURVE_CHANNELS) { set_error("no such curve", NULL); return -1; }
+    if (count < 2 || count > OMA_CURVE_MAX) { set_error("a curve needs 2 to 20 nodes", NULL); return -1; }
+    if (type < CUBIC_SPLINE || type > MONOTONE_HERMITE) { set_error("unknown curve type", NULL); return -1; }
+    if (which && *cf.autoscale == 0) for (int ch = 1; ch < OMA_CURVE_CHANNELS; ++ch) {
+        memcpy(cf.nodes + ch * OMA_CURVE_MAX, cf.nodes, OMA_CURVE_MAX * sizeof *cf.nodes);
+        cf.num[ch] = cf.num[0]; cf.type[ch] = cf.type[0];
+    }
+    *cf.autoscale = which ? 1 : 0;
+    if (!cf.m->enabled) *cf.compensate = TRUE;
+    curve_write(&cf, which ? which - 1 : 0, x, y, count, type);
+    oma_add_history_item(&g_dev, cf.m, TRUE, TRUE);
+    dt_dev_write_history(&g_dev);
+    return 0;
+}
+
 int oma_engine_curve_set_linked(int imgid, int linked) {
     oma_curve_fields cf;
     if (curve_fields(imgid, &cf)) return -1;
@@ -424,6 +442,56 @@ int oma_engine_curve_sample(int imgid, int channel, float *y, int res) {
         y[k] = fminf(1.f, fmaxf(0.f, v));
     }
     free(tangents);
+    return 0;
+}
+
+// ── the Luma curve over omarawcurve ─────────────────────────────────────
+static dt_iop_module_t *luma_curve_module(int imgid) {
+    if (load(imgid)) return NULL;
+    dt_iop_module_t *m = find_module("omarawcurve");
+    if (!m || (size_t)m->params_size != sizeof(oma_luma_curve)) { set_error("The Luma curve needs the updated engine", NULL); return NULL; }
+    return m;
+}
+
+int oma_engine_luma_curve_get(int imgid, oma_curve_info *info) {
+    memset(info, 0, sizeof *info);
+    dt_iop_module_t *m = luma_curve_module(imgid);
+    if (!m) return -1;
+    const oma_luma_curve *p = (const oma_luma_curve *)m->params;
+    info->found = 1;
+    info->enabled = m->enabled;
+    info->type = CUBIC_SPLINE;
+    info->count = CLAMP(p->count, 0, OMA_PC_NODES);
+    for (int i = 0; i < info->count; ++i) { info->x[i] = p->x[i]; info->y[i] = p->y[i]; }
+    return 0;
+}
+
+int oma_engine_luma_curve_set(int imgid, const float *x, const float *y, int count) {
+    dt_iop_module_t *m = luma_curve_module(imgid);
+    if (!m) return -1;
+    if (count < 2 || count > OMA_PC_NODES) { set_error("a curve needs 2 to 20 nodes", NULL); return -1; }
+    float xs[OMA_PC_NODES] = { 0 }, ys[OMA_PC_NODES] = { 0 };
+    for (int i = 0; i < count; ++i) {
+        if (!isfinite(x[i]) || !isfinite(y[i])) { set_error("non-finite curve node", NULL); return -1; }
+        const float kx = oma_pc_clamp(x[i]), ky = oma_pc_clamp(y[i]);
+        int j = i - 1;
+        while (j >= 0 && xs[j] > kx) { xs[j + 1] = xs[j]; ys[j + 1] = ys[j]; --j; }
+        xs[j + 1] = kx; ys[j + 1] = ky;
+    }
+    for (int i = 1; i < count; ++i) if (xs[i] - xs[i - 1] < 1e-4f) { set_error("two curve nodes share a position", NULL); return -1; }
+    oma_luma_curve *p = (oma_luma_curve *)m->params;
+    memcpy(p->x, xs, sizeof xs);
+    memcpy(p->y, ys, sizeof ys);
+    p->count = count;
+    oma_add_history_item(&g_dev, m, TRUE, TRUE);
+    dt_dev_write_history(&g_dev);
+    return 0;
+}
+
+int oma_engine_luma_curve_sample(int imgid, float *y, int res) {
+    oma_curve_info ci;
+    if (res < 2 || !y || oma_engine_luma_curve_get(imgid, &ci)) return -1;
+    oma_pc_sample(ci.x, ci.y, ci.count, y, res);
     return 0;
 }
 

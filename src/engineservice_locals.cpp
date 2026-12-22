@@ -279,6 +279,50 @@ void EngineService::setCurveLinked(bool linked) {
     requestRender();
 }
 
+QStringList EngineService::pointCurveNames() {
+    return {QStringLiteral("luma"), QStringLiteral("rgb"), QStringLiteral("red"), QStringLiteral("green"), QStringLiteral("blue")};
+}
+
+void EngineService::setPointCurve(const QString &name, const QVariantList &xs, const QVariantList &ys, int type) {
+    const int which = int(pointCurveNames().indexOf(name));
+    editBoundary(QStringLiteral("pointcurve-") + name);
+    if (m_imgid < 0 || which < 0 || xs.size() < 2 || xs.size() != ys.size()) return;
+    m_dirty = true;
+    // Optimistic, as setCurve is: the nodes follow the drag.
+    const auto drawn = [&](QVariantMap c) {
+        c[QStringLiteral("xs")] = xs; c[QStringLiteral("ys")] = ys;
+        if (which > 0) { c[QStringLiteral("count")] = int(xs.size()); c[QStringLiteral("type")] = type; }
+        return c;
+    };
+    QVariantList channels = m_curve.value(QStringLiteral("channels")).toList();
+    const bool linked = m_curve.value(QStringLiteral("linked"), true).toBool();
+    const int at = qMax(0, which - 2);
+    if (type < 0) type = channels.value(linked ? 0 : at).toMap().value(QStringLiteral("type"), 2).toInt();
+    if (which == 0) {
+        QVariantMap luma = drawn(m_curve.value(QStringLiteral("luma")).toMap());
+        luma[QStringLiteral("enabled")] = true;
+        m_curve[QStringLiteral("luma")] = luma;
+        emit curveChanged();
+    } else if (channels.size() == 3) {
+        // One RGB curve or three separate ones, as oma_engine_curve_draw keeps them.
+        if (which > 1 && linked) channels[1] = channels[2] = QVariant(channels[0]);
+        channels[at] = drawn(channels[at].toMap());
+        m_curve[QStringLiteral("channels")] = channels;
+        m_curve[QStringLiteral("linked")] = which == 1;
+        m_curve[QStringLiteral("enabled")] = true;
+        emit curveChanged();
+    }
+    QMetaObject::invokeMethod(m_worker, "setPointCurve", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(int, which),
+                              Q_ARG(QVariantList, xs), Q_ARG(QVariantList, ys), Q_ARG(int, type));
+    refresh();
+    requestRender();
+}
+
+void EngineService::resetPointCurve(const QString &name) {
+    editBoundary();
+    setPointCurve(name, QVariantList{0.0, 1.0}, QVariantList{0.0, 1.0});
+}
+
 void EngineService::resetCurve(int channel) {
     editBoundary();
     const QVariantList channels = m_curve.value(QStringLiteral("channels")).toList();
@@ -499,7 +543,7 @@ void EngineService::resetTool(const QString &key) {
     } else if (key == "presence") {
         for (const auto &op : {"bilat", "diffuse", "hazeremoval"}) resetModule(op);
     } else if (key == "curves") {
-        resetModule("rgbcurve"); resetModule("tonecurve");
+        resetModule("omarawcurve"); resetModule("rgbcurve"); resetModule("tonecurve");
     } else if (key == "lab") {
         resetLabColour();
     } else if (key == "capture") {

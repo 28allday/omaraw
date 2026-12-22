@@ -83,6 +83,8 @@ class EngineService : public QObject {
     Q_PROPERTY(int activeSpot READ activeSpot WRITE setActiveSpot NOTIFY activeSpotChanged)
     // Tone curve (rgbcurve): {found, enabled, linked, channels: [{count, type,
     // xs, ys, samples[65]} x 3]}. Channel 0 is RGB while linked, else red.
+    // Its "luma" is the Luma curve (omarawcurve): {found, enabled, type, xs,
+    // ys, samples[65]}.
     Q_PROPERTY(QVariantMap curve READ curve NOTIFY curveChanged)
     // Parametric curve (tonecurve L): {found, enabled, highlights, lights,
     // darks, shadows} each -100..100, plus xs/ys of the nodes.
@@ -101,8 +103,9 @@ class EngineService : public QObject {
     Q_PROPERTY(int renderWidth READ renderWidth NOTIFY renderedChanged)
     Q_PROPERTY(int renderHeight READ renderHeight NOTIFY renderedChanged)
     Q_PROPERTY(QVariantList histogram READ histogram NOTIFY renderedChanged)
-    // The tone curve's INPUT histogram (the render without rgbcurve), loaded
-    // on request per render; empty until the first load or after a new image.
+    // INPUT histogram of the Luma curve or of the RGB curves (the render
+    // without that module), loaded on request per render; empty until the first
+    // load or after a new image.
     Q_PROPERTY(QVariantList curveHistogram READ curveHistogram NOTIFY curveHistogramChanged)
     // image://engine/<imgid>?g=<generation> — changes on every render.
     Q_PROPERTY(QString renderSource READ renderSource NOTIFY renderedChanged)
@@ -169,7 +172,7 @@ public:
     int renderHeight() const { return m_image.height(); }
     QVariantList histogram() const { return m_histogram; }
     QVariantList curveHistogram() const { return m_curveHistogram; }
-    Q_INVOKABLE void loadCurveHistogram();
+    Q_INVOKABLE void loadCurveHistogram(bool luma);
     const QImage &image() const { return m_image; }
     QString renderSource() const;
     // The worker, for tests that must call the bridge on its thread.
@@ -469,6 +472,12 @@ public:
     QVariantMap curve() const { return m_curve; }
     Q_INVOKABLE void setCurve(int channel, const QVariantList &xs, const QVariantList &ys, int type);
     Q_INVOKABLE void setCurveLinked(bool linked);
+    // The curves by name: luma, rgb, red, green, blue. RGB and the three
+    // colours share rgbcurve, which holds either the one or the three: drawing
+    // on the other kind switches over. type -1 keeps the curve's own.
+    static QStringList pointCurveNames();
+    Q_INVOKABLE void setPointCurve(const QString &name, const QVariantList &xs, const QVariantList &ys, int type = -1);
+    Q_INVOKABLE void resetPointCurve(const QString &name);
     Q_INVOKABLE void resetCurve(int channel);
     QVariantMap parametric() const { return m_parametric; }
     // region 0 highlights, 1 lights, 2 darks, 3 shadows; value -100..100
@@ -772,6 +781,7 @@ private:
     int m_renderSerial = 0;
     QVariantList m_params, m_history, m_histogram, m_locals;
     QVariantList m_curveHistogram;
+    QString m_curveHistogramOp = QStringLiteral("rgbcurve");
     int m_curveHistogramSerial = 0, m_paramsSerial = 0, m_paramsVersion = 0;
     void paramsTouched();
     mutable QHash<QString, QVariantList> m_byOp;

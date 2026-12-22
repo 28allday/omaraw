@@ -360,7 +360,7 @@ QString EngineService::groupOf(const QVariantMap &row) {
     if(row.value("rasterset").toBool()) return "local";
     if (row.value(QStringLiteral("local")).toBool() || row.value(QStringLiteral("localset")).toBool()) return QStringLiteral("local");
     if (row.value(QStringLiteral("spotset")).toBool()) return QStringLiteral("retouch");
-    if (row.value(QStringLiteral("curveset")).toBool() || row.value(QStringLiteral("tonecurveset")).toBool()) return QStringLiteral("curve");
+    if (row.value(QStringLiteral("curveset")).toBool() || row.value(QStringLiteral("lumacurveset")).toBool() || row.value(QStringLiteral("tonecurveset")).toBool()) return QStringLiteral("curve");
     if (row.value(QStringLiteral("zoneset")).toBool()) return QStringLiteral("color");
     const QString op = row.value(QStringLiteral("op")).toString(), field = row.value(QStringLiteral("field")).toString();
     if (op == QLatin1String("omarawprofile")) return QStringLiteral("profile");
@@ -391,6 +391,7 @@ QString EngineService::moduleOf(const QVariantMap &row) {
     if (row.value("spotset").toBool()) return "retouch";
     if (row.value("local").toBool() || row.value("localset").toBool()) return {};
     if (row.value("curveset").toBool()) return QStringLiteral("rgbcurve");
+    if (row.value("lumacurveset").toBool()) return QStringLiteral("omarawcurve");
     if (row.value("tonecurveset").toBool()) return QStringLiteral("tonecurve");
     if (row.value("zoneset").toBool()) return QStringLiteral("colorzones");
     return row.value("op").toString();
@@ -586,7 +587,9 @@ QVariantList EngineService::paramsFor(const QString &op) const {
     return m_byOp.value(op);
 }
 
-void EngineService::loadCurveHistogram() {
+void EngineService::loadCurveHistogram(bool luma) {
+    const QString op = luma ? QStringLiteral("omarawcurve") : QStringLiteral("rgbcurve");
+    if (op != m_curveHistogramOp) { m_curveHistogramOp = op; m_curveHistogramSerial = -1; m_curveHistogram.clear(); emit curveHistogramChanged(); }
     if (m_imgid < 0 || !m_ready || m_renderSerial == 0) return;
     // A second render of the whole picture: made once per set of settings
     // (a zoom or pan changes nothing it shows), and never queued behind
@@ -594,7 +597,7 @@ void EngineService::loadCurveHistogram() {
     if (m_curveHistogramSerial == m_paramsSerial || m_curveHistogramInFlight) return;
     m_curveHistogramSerial = m_paramsSerial;
     m_curveHistogramInFlight = true;
-    QMetaObject::invokeMethod(m_worker, "inputHistogram", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(QString, QStringLiteral("rgbcurve")), Q_ARG(int, m_paramsSerial));
+    QMetaObject::invokeMethod(m_worker, "inputHistogram", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(QString, op), Q_ARG(int, m_paramsSerial));
 }
 
 void EngineService::loadLensCandidates() {

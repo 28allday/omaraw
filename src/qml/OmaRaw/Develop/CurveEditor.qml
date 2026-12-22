@@ -40,7 +40,10 @@ Item {
     // first one arrives.
     readonly property var histogram: (engine.curveHistogram && engine.curveHistogram.length === 3) ? engine.curveHistogram : (engine.histogram || [])
     onHistogramChanged: root.repaint()
-    function askHistogram() { if (visible && showHistogram) engine.loadCurveHistogram() }
+    function askHistogram() { if (visible && showHistogram) engine.loadCurveHistogram(luma) }
+    // Which tool's input the histogram shows.
+    property bool luma: false
+    onLumaChanged: askHistogram()
     // A hidden editor (another section is open) paints nothing: it notes
     // that it is out of date and paints once when it is shown again.
     property bool stale: false

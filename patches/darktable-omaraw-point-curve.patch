@@ -1,0 +1,60 @@
+--- a/src/iop/CMakeLists.txt
++++ b/src/iop/CMakeLists.txt
+@@ -153,6 +153,7 @@
+ add_iop(omarawgrade "omarawgrade.c")
+ add_iop(omarawprofile "omarawprofile.c")
+ add_iop(omarawmatch "omarawmatch.c")
++add_iop(omarawcurve "omarawcurve.c")
+ add_iop(omarawlook "omarawlook.c")
+ add_iop(omarawdnggain "omarawdnggain.c")
+ add_iop(omarawhalation "omarawhalation.c")
+--- a/src/common/iop_order.c
++++ b/src/common/iop_order.c
+@@ -165,6 +165,7 @@
+   { { 57.9f }, "omarawgrade", 0 },
+   { { 57.97f }, "omarawhalation", 0 },
+   { { 57.98f }, "omarawprint", 0 },
++  { { 57.985f }, "omarawcurve", 0 },
+   { { 57.99f }, "omarawprofile", 0 },
+   { { 57.995f }, "omarawmatch", 0 },
+   { {58.0f }, "colorout", 0},
+@@ -299,6 +300,7 @@
+   { { 69.9f }, "omarawgrade", 0 },
+   { { 69.97f }, "omarawhalation", 0 },
+   { { 69.98f }, "omarawprint", 0 },
++  { { 69.985f }, "omarawcurve", 0 },
+   { { 69.99f }, "omarawprofile", 0 },
+   { { 69.995f }, "omarawmatch", 0 },
+   { {70.0f }, "colorout", 0},
+@@ -428,6 +430,7 @@
+   { { 69.9f }, "omarawgrade", 0 },
+   { { 69.97f }, "omarawhalation", 0 },
+   { { 69.98f }, "omarawprint", 0 },
++  { { 69.985f }, "omarawcurve", 0 },
+   { { 69.99f }, "omarawprofile", 0 },
+   { { 69.995f }, "omarawmatch", 0 },
+   { {70.0f }, "colorout", 0},
+@@ -558,6 +561,7 @@
+   { { 69.9f }, "omarawgrade", 0 },
+   { { 69.97f }, "omarawhalation", 0 },
+   { { 69.98f }, "omarawprint", 0 },
++  { { 69.985f }, "omarawcurve", 0 },
+   { { 69.99f }, "omarawprofile", 0 },
+   { { 69.995f }, "omarawmatch", 0 },
+   { { 70.0f }, "colorout", 0 },
+@@ -690,6 +694,7 @@
+   { { 69.9f }, "omarawgrade", 0 },
+   { { 69.97f }, "omarawhalation", 0 },
+   { { 69.98f }, "omarawprint", 0 },
++  { { 69.985f }, "omarawcurve", 0 },
+   { { 69.99f }, "omarawprofile", 0 },
+   { { 69.995f }, "omarawmatch", 0 },
+   { { 70.0f }, "colorout", 0 },
+@@ -820,6 +825,7 @@
+   _insert_before(iop_order_list, "colorout", "omarawhalation");
+   _insert_before(iop_order_list, "colorout", "omarawprint");
+   _insert_before(iop_order_list, "colorout", "omarawprofile");
++  _insert_before(iop_order_list, "omarawprofile", "omarawcurve");
+   _insert_before(iop_order_list, "colorout", "omarawmatch");
+   _omaraw_ensure_after(iop_order_list, "channelmixerrgb", "omarawdnggain");
+   _omaraw_ensure_after(iop_order_list, "omarawdnggain", "omarawlook");
