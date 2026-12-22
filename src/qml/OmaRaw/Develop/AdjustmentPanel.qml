@@ -41,7 +41,7 @@ Rectangle {
     readonly property var toolOrder: ["colorin", "negadoctor", "aidenoise", "denoiseprofile", "capture", "airemove", "flip", "lens", "cacorrect", "defringe", "ashift", "crop", "channelmixerrgb", "highlights", "light", "sigmoid", "filmicrgb", "toneequal", "rgblevels", "curves", "primaries", "omarawmatch", "omarawgrade", "colorbalancergb", "colorzones", "colorequal", "lab", "monochrome", "omarawprofile", "omarawprint", "lut3d", "presence", "contrastntexture", "atrous", "sharpen", "omarawhalation", "bloom", "vignette", "grain"]
     readonly property var combinedTools: ({light:["exposure", "shadhi"], presence:["bilat", "diffuse", "hazeremoval"]})
     function toolKey(key) {
-        if (key === "rgbcurve" || key === "tonecurve") return "curves"
+        if (key === "omarawcurve" || key === "rgbcurve" || key === "tonecurve") return "curves"
         for (const combined of Object.keys(combinedTools)) if (combinedTools[combined].includes(key)) return combined
         return key
     }
@@ -220,6 +220,7 @@ Rectangle {
                 engine.setModuleEnabled("denoiseprofile", false); engine.setModuleEnabled("hotpixels", false)
             }
         } else if (key === "Curve") {
+            engine.resetModule("omarawcurve")
             engine.resetModule("rgbcurve")
             engine.resetModule("tonecurve")
         }

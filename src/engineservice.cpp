@@ -401,11 +401,13 @@ EngineService::EngineService(QObject *parent) : QObject(parent) {
     });
     connect(m_worker, &EngineWorker::cropRead, this, [this](int imgid, const QVariantMap &c) { if (imgid != m_imgid) return; m_crop = c; emit cropChanged(); });
     connect(m_worker, &EngineWorker::inputHistogramRead, this, [this](int imgid, const QString &op, int serial, const QVariantList &bins) {
-        if (imgid != m_imgid || op != QLatin1String("rgbcurve")) return;
+        if (imgid != m_imgid) return;
         m_curveHistogramInFlight = false;
+        const bool luma = m_curveHistogramOp == QLatin1String("omarawcurve");
+        if (op != m_curveHistogramOp) { loadCurveHistogram(luma); return; }
         if (!bins.isEmpty()) { m_curveHistogram = bins; emit curveHistogramChanged(); }
         // Settings moved on while it was being made: one more, for the latest.
-        if (serial != m_paramsSerial) loadCurveHistogram();
+        if (serial != m_paramsSerial) loadCurveHistogram(luma);
     });
     connect(m_worker, &EngineWorker::lensRead, this, [this](int imgid, const QVariantMap &l) { if (imgid != m_imgid || l == m_lensProfile) return; m_lensProfile = l; emit lensProfileChanged(); });
     connect(m_worker, &EngineWorker::cameraProfilesRead, this, [this](int imgid, const QVariantMap &state) {

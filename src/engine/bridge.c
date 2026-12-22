@@ -1,6 +1,7 @@
 #include "bridge.h"
 #include "working_cache.h"
 #include "../imagematchmath.h"
+#include "../pointcurve.h"
 #include "../creativeprofiledata.h"
 #include "dng_gain.h"
 #include "../colourbridge.h"

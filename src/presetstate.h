@@ -12,6 +12,7 @@ inline QString owner(const QVariantMap &row) {
     if (row.value("rasterset").toBool()) return "@raster";
     if (row.value("liquifyset").toBool()) return "@liquify";
     if (row.value("curveset").toBool()) return "rgbcurve";
+    if (row.value("lumacurveset").toBool()) return "omarawcurve";
     if (row.value("tonecurveset").toBool()) return "tonecurve";
     if (row.value("zoneset").toBool()) return "colorzones";
     return row.value("op").toString();
@@ -56,6 +57,10 @@ inline QVariantList snapshot(const QVariantList &params, const QVariantMap &tool
         out << QVariantMap{{QStringLiteral("curveset"), true}, {QStringLiteral("linked"), curve.value(QStringLiteral("linked"), true)},
                            {QStringLiteral("enabled"), curve.value(QStringLiteral("enabled"), false)}, {QStringLiteral("channels"), channels}};
     }
+    const QVariantMap luma = curve.value(QStringLiteral("luma")).toMap();
+    if (luma.value(QStringLiteral("found")).toBool())
+        out << QVariantMap{{QStringLiteral("lumacurveset"), true}, {QStringLiteral("enabled"), luma.value(QStringLiteral("enabled"), false)},
+                           {QStringLiteral("xs"), luma.value(QStringLiteral("xs"))}, {QStringLiteral("ys"), luma.value(QStringLiteral("ys"))}};
     if (parametric.value(QStringLiteral("found")).toBool()) {
         QVariantList ab;
         for (const QVariant &v : parametric.value(QStringLiteral("ab")).toList()) {

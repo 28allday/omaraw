@@ -1,13 +1,17 @@
 # Curves
 
-Open **Adjust ▸ Curves** for two ways to shape tone by hand. They sit at different points in the processing: the **Curve** acts on the scene's light before Tone's Contrast turns it into a picture, and **Tone regions** act on the finished picture after it.
+Open **Adjust ▸ Curves** for two ways to shape tone by hand: draw a **Curve**, or move the **Tone regions**.
 
 ## Curves
 
-A tone curve over the picture's RGB. Click to add a node, drag it, right-click a node to remove it. Its scale is lightness: middle grey (18% of white) sits at the centre, 0.5 in is 0.5 out until you move it, and the right-hand end is diffuse white. Behind the curve sits its input histogram: the light as the curve receives it, before Contrast, so the nodes land on the tones they act on. Anything brighter than white (a bright sky, a lamp) gathers at the right-hand end; Contrast still brings it into the picture afterwards.
+One graph for five curves. A dot beside a name marks a curve that is not straight. Looking at a curve changes nothing; drawing on it does.
 
-- **Shared**, or **R**, **G** and **B** apart. Splitting copies the shared curve into each channel.
-- **Interpolation**: Monotone never overshoots; Catmull-Rom and Cubic spline are smoother between nodes.
+- **Luma** works on the finished picture, after Contrast or a print stock. It changes brightness alone: each colour keeps its hue and saturation, and one that would leave the range of the picture eases towards grey instead of clipping. Both scales run from 0 to 255.
+- **RGB**, **R**, **G** and **B** work on the scene's light, before Contrast, with mid grey at the centre. A photo has either one RGB curve or three separate ones. Drawing on R, G or B starts from the RGB curve and gives each colour its own; drawing on RGB afterwards replaces the three with one. Undo brings them back.
+
+Luma adds to the others, so it can be combined with either. The heading names the curve in view, and its dot, **↺** and ⋯ menu act on Luma, or on RGB, R, G and B together.
+
+Click to add a point, drag it, right-click a point to remove it. The list under the graph sets how the line runs between points for RGB, R, G and B. Behind the curve sits the histogram of the picture as that curve receives it. The **↺** beside the names straightens the curve shown and leaves the others.
 
 ## Tone regions
 
