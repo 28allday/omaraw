@@ -1,0 +1,45 @@
+--- a/src/iop/retouch.c
++++ b/src/iop/retouch.c
+@@ -3309,10 +3309,12 @@
+                               const float cx,
+                               const float cy)
+ {
+-  const size_t rowsize = sizeof(float) * ch * MIN(roi_out->width, roi_in->width);
++  const int x_to = MIN(roi_out->width, roi_in->width);
++  const size_t rowsize = sizeof(float) * ch * x_to;
+   const int xoffs = roi_out->x - roi_in->x - dx;
+   const int yoffs = roi_out->y - roi_in->y - dy;
+   const int y_to = MIN(roi_out->height, roi_in->height);
++  const gboolean inside = xoffs >= 0 && xoffs + x_to <= roi_in->width;
+ 
+   // treat a negligibly small rotation as no rotation: skips the resampling
+   // path (cheaper) and avoids artifacts from repeated UI actions
+@@ -3321,12 +3323,15 @@
+     DT_OMP_FOR()
+     for(int y = 0; y < y_to; y++)
+     {
+-      const size_t iindex = ((size_t)(y + yoffs) * roi_in->width + xoffs) * ch;
+-      const size_t oindex = (size_t)y * roi_out->width * ch;
+-      const float *in1 = in + iindex;
+-      float *out1 = out + oindex;
++      const float *in1 = in + (size_t)CLAMP(y + yoffs, 0, roi_in->height - 1) * roi_in->width * ch;
++      float *out1 = out + (size_t)y * roi_out->width * ch;
+ 
+-      memcpy(out1, in1, rowsize);
++      // After rounding, the area can start a pixel outside the picture.
++      if(inside)
++        memcpy(out1, in1 + xoffs * ch, rowsize);
++      else
++        for(int x = 0; x < x_to; x++)
++          memcpy(out1 + (size_t)x * ch, in1 + (size_t)CLAMP(x + xoffs, 0, roi_in->width - 1) * ch, sizeof(float) * ch);
+     }
+   }
+   else
+@@ -3342,7 +3347,6 @@
+     // coords), mapped into the source region in roi_in coordinates.
+     const float cx_source = cx + xoffs;
+     const float cy_source = cy + yoffs;
+-    const int x_to = MIN(roi_out->width, roi_in->width);
+ 
+     DT_OMP_FOR()
+     for(int y = 0; y < y_to; y++)
