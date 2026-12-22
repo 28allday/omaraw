@@ -963,6 +963,7 @@ void EngineService::editBoundary(const QString &key) {
     }
     const bool continues = !key.isEmpty() && key == m_editKey && m_editClock.isValid() && m_editClock.elapsed() < 700;
     m_editKey = key; m_editClock.restart();
+    if (key.isEmpty()) emit editedElsewhere();
     if (continues) return;
     QMetaObject::invokeMethod(m_worker, "beginEdit", Qt::QueuedConnection, Q_ARG(int, m_imgid));
 }

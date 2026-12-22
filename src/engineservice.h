@@ -659,6 +659,8 @@ signals:
     void historyJumped();
     // Discard deferred control input before replacing the current edit.
     void editStateReplaced();
+    // A reset, preset, paste or switch: anything but a slider or curve's stream of values.
+    void editedElsewhere();
     // Commit deferred control input before Auto chooses its metering frame.
     void autoExposureRequested();
     void syncChanged();
