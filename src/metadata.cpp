@@ -497,7 +497,12 @@ QImage preview(const QString &path, int maxEdge, const std::atomic_bool *cancel)
                 const auto &x = lr->thumbs_list.thumblist[a], &y = lr->thumbs_list.thumblist[b];
                 return previewOrder(std::max(x.twidth, x.theight), std::max(y.twidth, y.theight), maxEdge);
             });
-            if (previews.isEmpty()) previews << -1;
+            // Canon CR2 also carries a small bitmap of linear sensor colour,
+            // without white balance: it shows pink, so it is no preview. Its
+            // depth and label differ by model; the real previews are JPEGs.
+            if (format == QLatin1String("CR2"))
+                previews.removeIf([&](int i) { return lr->thumbs_list.thumblist[i].tformat != LIBRAW_INTERNAL_THUMBNAIL_JPEG; });
+            if (previews.isEmpty() && !lr->thumbs_list.thumbcount) previews << -1;
             for (int index : previews) {
                 if (cancelled(cancel)) return {};
                 int error = index < 0 ? libraw_unpack_thumb(lr) : libraw_unpack_thumb_ex(lr, index);
