@@ -587,14 +587,17 @@ QVariantList EngineService::paramsFor(const QString &op) const {
 }
 
 void EngineService::loadCurveHistogram() {
-    if (m_imgid < 0 || !m_ready || m_renderSerial == 0) return;
+    if (m_imgid < 0 || !m_ready || m_renderSerial == 0 || previewEditing()) return;
     // A second render of the whole picture: made once per set of settings
     // (a zoom or pan changes nothing it shows), and never queued behind
     // another, so a drag does not stack them up on the engine's thread.
     if (m_curveHistogramSerial == m_paramsSerial || m_curveHistogramInFlight) return;
     m_curveHistogramSerial = m_paramsSerial;
     m_curveHistogramInFlight = true;
-    QMetaObject::invokeMethod(m_worker, "inputHistogram", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(QString, QStringLiteral("rgbcurve")), Q_ARG(int, m_paramsSerial));
+    // The size of the picture shown during a drag, whose stages it shares.
+    const double scale = qMin(1.0, 1024.0 / qMax(1, qMax(m_viewW, m_viewH)));
+    QMetaObject::invokeMethod(m_worker, "inputHistogram", Qt::QueuedConnection, Q_ARG(int, m_imgid), Q_ARG(QString, QStringLiteral("rgbcurve")), Q_ARG(int, m_paramsSerial),
+                              Q_ARG(int, qMax(1, int(m_viewW * scale))), Q_ARG(int, qMax(1, int(m_viewH * scale))), Q_ARG(int, m_generation.load()));
 }
 
 void EngineService::loadLensCandidates() {

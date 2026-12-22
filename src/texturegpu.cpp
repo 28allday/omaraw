@@ -2,11 +2,48 @@
 #include "texturebridge.h"
 #include <oma/gpu/pipeline.h>
 #include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QThreadPool>
 #include <cstring>
 
 namespace {
 std::atomic_bool textureCancelled{false};
 std::atomic<qulonglong> gpuCalls{0}, cpuCalls{0}, warmups{0};
+std::atomic_bool waking{false};
+
+// A laptop's second graphics card powers down when idle and takes about a
+// second to come back. Reading its state does not wake it.
+bool graphicsAsleep() {
+    static const QStringList states = [] {
+        QStringList found;
+        const QDir root("/sys/bus/pci/devices");
+        for (const QString &name : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+            QFile kind(root.filePath(name + "/class"));
+            if (kind.open(QIODevice::ReadOnly) && kind.readAll().startsWith("0x03"))
+                found << root.filePath(name + "/power/runtime_status");
+        }
+        return found;
+    }();
+    for (const QString &path : states) {
+        QFile state(path);
+        if (state.open(QIODevice::ReadOnly) && state.readAll().trimmed() == "suspended") return true;
+    }
+    return false;
+}
+// Meanwhile the caller's frames are done on the CPU: tryRunInto never waits
+// for a context in use.
+void wakeGraphics(std::shared_ptr<oma::gpu::Context> gpu) {
+    if (waking.exchange(true)) return;
+    QThreadPool::globalInstance()->start([gpu = std::move(gpu)] {
+        try {
+            oma::gpu::Image small(16, 16);
+            oma::gpu::Pipeline pipeline; pipeline.texture(1, 1);
+            gpu->run(small, pipeline, oma::gpu::Preference::Vulkan);
+        } catch (const std::exception &) {}
+        waking.store(false);
+    });
+}
 }
 
 int ColourPipeline::texture(const float *input, float *output, int w, int h,
@@ -22,21 +59,26 @@ int ColourPipeline::texture(const float *input, float *output, int w, int h,
             gpu = m_textureGpu;
         }
         if (!gpu) {
-            const auto caps = primaryGpu->capabilities();
-            QMutexLocker lock(&m_mutex);
-            if (!m_gpu) return 0;
-            if (!m_textureGpu) {
-                oma::gpu::Options options;
-                options.maxError = .0001; options.meanError = .00001;
-                options.memoryBudgetBytes = caps.vramBytes >= (3ULL << 30)
-                    ? std::min<uint64_t>(2ULL << 30, caps.vramBytes / 3)
-                    : 640ULL * 1024 * 1024;
-                options.sharedDevice = primaryGpu->sharedDevice();
-                options.qualificationCachePath = qualificationCachePath("texture");
-                m_textureGpu = std::make_shared<oma::gpu::Context>(options);
-            }
-            gpu = m_textureGpu;
+            // Starting Vulkan can take a second, more with the card asleep.
+            if (!waking.exchange(true)) QThreadPool::globalInstance()->start([this, primaryGpu] {
+                try {
+                    const auto caps = primaryGpu->capabilities();
+                    oma::gpu::Options options;
+                    options.maxError = .0001; options.meanError = .00001;
+                    options.memoryBudgetBytes = caps.vramBytes >= (3ULL << 30)
+                        ? std::min<uint64_t>(2ULL << 30, caps.vramBytes / 3)
+                        : 640ULL * 1024 * 1024;
+                    options.sharedDevice = primaryGpu->sharedDevice();
+                    options.qualificationCachePath = qualificationCachePath("texture");
+                    auto made = std::make_shared<oma::gpu::Context>(options);
+                    QMutexLocker lock(&m_mutex);
+                    if (m_gpu && !m_textureGpu) m_textureGpu = std::move(made);
+                } catch (const std::exception &e) { qWarning() << "Texture GPU unavailable:" << e.what(); }
+                waking.store(false);
+            });
+            return 0;
         }
+        if (cpuMs < 0 && (waking.load() || graphicsAsleep())) { wakeGraphics(gpu); return 0; }
         const oma::gpu::ImageView source{w, h, input, size_t(w) * 16};
         oma::gpu::Pipeline pipeline; pipeline.texture(amount, sourceScale);
         if (cpuMs >= 0) {

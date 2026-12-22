@@ -765,6 +765,20 @@ void Backend::clearSelection() {
     selectionSetChanged(before);
 }
 
+QVariantList Backend::neighbours() {
+    const int row = m_model.rowOf(m_currentId);
+    if (row < 0) return {};
+    if (m_neighbourRow >= 0 && row != m_neighbourRow) m_goingBack = row < m_neighbourRow;
+    m_neighbourRow = row;
+    QVariantList out;
+    for (const int beside : {m_goingBack ? row - 1 : row + 1, m_goingBack ? row + 1 : row - 1}) {
+        if (beside < 0 || beside >= m_model.rowCount()) continue;
+        const AssetRecord r = m_catalog.asset(m_model.idAt(beside));
+        if (r.id) out << QVariantMap{{QStringLiteral("path"), r.path}, {QStringLiteral("variant"), r.variant}};
+    }
+    return out;
+}
+
 void Backend::step(int delta) {
     if (m_model.rowCount() == 0) return;
     int row = m_model.rowOf(m_currentId);

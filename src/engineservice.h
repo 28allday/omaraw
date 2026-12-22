@@ -4,6 +4,7 @@
 // more renders than the engine can keep up with.
 #pragma once
 
+#include <QTimer>
 #include <QImage>
 #include <QCache>
 #include <QRectF>
@@ -206,6 +207,8 @@ public:
                               const QString &source, const QVariantList &values);
     QImage originalCopy() const { QMutexLocker l(&m_imageMutex); return m_original; }
     QImage viewCopy() const { QMutexLocker l(&m_imageMutex); return m_viewImage; }
+    // The render as the screen gets it, converted once however many viewers ask.
+    QImage displayCopy();
     QImage linearCopy() const { QMutexLocker l(&m_imageMutex); return m_linearImage; }
     QImage originalViewCopy() const { QMutexLocker l(&m_imageMutex); return m_originalView; }
     bool proofOn() const { return m_proofOn; }
@@ -286,6 +289,8 @@ public:
     Q_INVOKABLE void applyPresetValuesTo(const QVariantList &items, const QVariantList &values);
     Q_INVOKABLE void applyValues(const QVariantList &values);
     QObject *imageMatch() const;
+    // The photos likely to be opened next, {path, variant} in that order.
+    Q_INVOKABLE void prepareAhead(const QVariantList &photos);
     void requestImageMatch(int ticket,const QString &action,const QVariantMap &data,
                            const std::shared_ptr<std::atomic<int>> &cancel);
     // Whether a module is on, as the parameter table last read it.
@@ -770,6 +775,8 @@ private:
     void requestOriginal();
     mutable QMutex m_imageMutex;
     int m_renderSerial = 0;
+    QTimer m_warmTimer;              // prepares the drag preview once a photo has settled
+    int m_warmedImage = -1;
     QVariantList m_params, m_history, m_histogram, m_locals;
     QVariantList m_curveHistogram;
     int m_curveHistogramSerial = 0, m_paramsSerial = 0, m_paramsVersion = 0;
@@ -826,8 +833,16 @@ private:
     QString m_maskColour = QStringLiteral("#ff3b30");
     double m_maskStrength = 0.6;
     QImage m_mask;
+    QImage m_displayImage; int m_displayRevision = -1;   // m_viewImage through the display transform
     QImage m_viewImage, m_originalView; // float linear, transformed only by photo providers
     QImage m_linearImage;              // unproofed float render for saved comparisons
+    QElapsedTimer m_sinceLoad;       // only read when profiling
+    int m_renderFlags = 0;           // the edit flags of that render
+    QTimer m_aheadTimer;             // prepares the photos beside the open one
+    QVariantList m_ahead;
+    void prepareNextAhead();
+    void viewDimensions(int cap, int *w, int *h) const;
+    void flushEdited();              // an edit whose last render was never waited for
     QImage m_plain;                  // the untouched sRGB render (the shown one may be proofed)
     QImage m_clipping;               // the clipping overlay, built when shown
     bool m_clippingShown = false;

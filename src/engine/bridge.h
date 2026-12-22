@@ -119,6 +119,10 @@ void oma_engine_region_hint(int x, int y, int width, int height);
 int oma_engine_render_region_mode(int imgid, int original, int uncropped,
                                   int x, int y, int width, int height, double scale,
                                   float **out, int *w, int *h);
+// Cached renders until turned off are a drag's smaller frames.
+void oma_engine_set_interactive(int on);
+// Renders a photo that is not open yet into its own context, ready for when it is.
+int oma_engine_render_ahead(int imgid, int max_w, int max_h);
 // `original` mode: 0 current, 1 history zero, 2 saved comparison history.
 // Modes 1 and 2 share the second preview context and are mutually exclusive.
 int oma_engine_preview_dimensions(int imgid, int original, int uncropped, int *width, int *height);

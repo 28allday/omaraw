@@ -16,7 +16,7 @@ import QtQuick
 QtObject {
     id: root
 
-    property int interval: 50
+    property int interval: 16
     // All continuous sliders/curves share the live-preview scheduling used
     // by the colour wheels. Reset, navigation and destruction release it.
     property bool editing: false
@@ -37,12 +37,19 @@ QtObject {
     // The last value sent: a release, arrow step or typed value that was
     // already sent by its own push is not sent a second time.
     property var lastSent: undefined
-    function transmit(value) { lastSent = value; root.send(value) }
+    property double sentAt: 0
+    function transmit(value) { lastSent = value; sentAt = Date.now(); root.send(value) }
+    // A frame that took longer than the pacing leaves nothing to wait for.
+    function schedule() {
+        const wait = root.interval - (Date.now() - root.sentAt)
+        if (wait <= 0) root.deliver()
+        else if (!timer.running) { timer.interval = wait; timer.start() }
+    }
     function push(value) {
         previewEditing(true)
         pending = value; has = true
-        if (!timer.running && !root.busy()) { has = false; timer.start(); transmit(value); return }
-        if (!timer.running) timer.start()
+        // While a render is in flight, its end sends the newest sample.
+        if (!root.busy()) schedule()
     }
     function flush(value) {
         timer.stop()
@@ -56,7 +63,9 @@ QtObject {
     property Connections engineWatch: Connections {
         target: engine
         ignoreUnknownSignals: true
-        function onBusyChanged() { if (!engine.busy && root.has && !timer.running) root.deliver() }
+        // Only the control in use listens: there are dozens of these.
+        enabled: root.editing || root.has || root.lastSent !== undefined
+        function onBusyChanged() { if (!engine.busy && root.has) root.schedule() }
         // These values belong to the state being replaced. Sending them
         // after Reset, Undo or a photo switch would restore the old edit.
         function onEditStateReplaced() { root.drop() }
@@ -69,7 +78,6 @@ QtObject {
     function deliver() {
         if (!has || root.busy()) return
         has = false; const v = pending; pending = undefined
-        timer.restart()
         transmit(v)
     }
 

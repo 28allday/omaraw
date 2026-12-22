@@ -753,7 +753,7 @@ struct Context::State {
 #endif
     static std::string key(ImageView image, const std::vector<Operation> &ops) {
         std::ostringstream out;
-        // A chain is per-pixel and Texture is keyed by (amount, sourceScale),
+        // A chain is per-pixel and Texture is keyed by (strength band, sourceScale),
         // so one qualification covers every size (including tiled full-res export).
         if (allChain(ops)) out << "chain:";
         else if (perPixel(ops)) out << "pixel:";
@@ -777,7 +777,10 @@ struct Context::State {
             }
             if (op.colour) out << op.colour->getCacheID();
             if (op.kind == Operation::Matrix) for (float v : op.matrix) out << number(v);
-            if (op.kind == Operation::Texture) out << number(op.textureAmount) << ":" << number(op.textureScale);
+            // The same kernels run at every strength, so one check stands for a
+            // quarter of the range. Keyed by the exact value, a slider met an
+            // unchecked one at nearly every step and stayed on the CPU.
+            if (op.kind == Operation::Texture) out << "band" << number(std::copysign(std::ceil(std::abs(op.textureAmount) / 25) * 25, op.textureAmount)) << ":" << number(op.textureScale);
         }
         return out.str();
     }

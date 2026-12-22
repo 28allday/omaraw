@@ -1127,7 +1127,7 @@ int oma_engine_render_exposure_meter(int imgid, float **out, int *w, int *h,
 int oma_engine_render_input(int imgid, const char *op, int max_w, int max_h, float **out, int *w, int *h) {
     if (load(imgid)) return -1;
     dt_iop_module_t *target = find_module(op);
-    if (!target) return oma_engine_render(imgid, max_w, max_h, out, w, h);
+    if (!target) return oma_engine_render_cached(imgid, max_w, max_h, out, w, h);
     int end = 0;
     GList *kept = history_keep(&end);
     const gboolean new_step = g_new_step;
@@ -1141,7 +1141,11 @@ int oma_engine_render_input(int imgid, const char *op, int max_w, int max_h, flo
         off = g_list_prepend(off, m);
     }
     dt_dev_write_history(&g_dev);
-    const int rc = oma_engine_render(imgid, max_w, max_h, out, w, h);
+    // In the drag preview's context, whose finished stages up to this module
+    // are the ones needed here.
+    oma_engine_set_interactive(1);
+    const int rc = oma_engine_render_cached(imgid, max_w, max_h, out, w, h);
+    oma_engine_set_interactive(0);
     for (GList *l = off; l; l = g_list_next(l)) ((dt_iop_module_t *)l->data)->enabled = TRUE;
     g_list_free(off);
     history_put_back(kept, end);

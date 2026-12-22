@@ -417,6 +417,9 @@ public:
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE bool isSelected(int id) const { return m_selection.contains(id); }
+    // The photos beside the current one, the way the user is going first:
+    // [{path, variant}], for the engine to prepare.
+    Q_INVOKABLE QVariantList neighbours();
     Q_INVOKABLE void step(int delta); // move current by delta rows, replace selection
     // Shift+arrow: moves the current photo and selects from the anchor to it.
     Q_INVOKABLE void extendSelection(int delta);
@@ -644,6 +647,7 @@ private:
     ResourceSettings m_resources;
     CatalogMaintenance m_maintenance;
     int m_folderListingRequest = 0;
+    int m_neighbourRow = -1; bool m_goingBack = false;   // neighbours()
     int m_firstEditChecked = 0;   // giveFirstEdit: the photo already looked at
     void refresh(bool preservePosition = false);
     void refreshAfterCull(int id);

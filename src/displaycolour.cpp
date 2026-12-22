@@ -215,7 +215,7 @@ QImage DisplayColour::transform(const QImage &image, const QByteArray &icc) {
         for (int y = 0; y < input.height(); ++y) cmsDoTransform(entry->handle, input.constScanLine(y), result.scanLine(y), input.width());
         result.setColorSpace(entry->targetSpace);
     }
-    return result.convertToFormat(QImage::Format_ARGB32);
+    return ColourPipeline::argb32(result);
 }
 QImage DisplayColour::convert(const QImage &image) const {
     QByteArray bytes;
@@ -223,5 +223,5 @@ QImage DisplayColour::convert(const QImage &image) const {
     const QImage shown = ColourPipeline::instance().present(image);
     // The view produces SDR sRGB. Monitor calibration follows it exactly
     // once; Wayland's compositor already owns that final conversion.
-    return bytes.isEmpty() ? shown.convertToFormat(QImage::Format_ARGB32) : transform(shown, bytes);
+    return bytes.isEmpty() ? ColourPipeline::argb32(shown) : transform(shown, bytes);
 }

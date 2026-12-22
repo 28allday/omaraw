@@ -22,18 +22,22 @@ Column {
     spacing: Theme.s1
     height: visible ? implicitHeight : 0
 
-    function count(op) { let n = 0; for (const p of root.rows) if (p.op === op) ++n; return n }
+    function count(op) { let n = 0; for (const p of root.liveRows) if (p.op === op) ++n; return n }
     // Rows persist across a parameter read-back (see StableList): a slider
     // being dragged must not be rebuilt under the pointer.
-    StableList { id: rowList; source: root.rows; key: p => p.op + ":" + p.field }
+    // Made when first seen, and kept up to date only while they are: most
+    // tools are folded or in another section, and there are hundreds of rows.
+    property var liveRows: []
+    Binding { target: root; property: "liveRows"; value: root.rows; when: root.visible; restoreMode: Binding.RestoreNone }
+    StableList { id: rowList; source: root.liveRows; key: p => p.op + ":" + p.field }
     Repeater {
         model: rowList.model
         Column {
             id: entry
             required property int index
             required property var modelData
-            readonly property var live: root.rows[index] || modelData
-            readonly property bool first: index === 0 || (root.rows[index - 1] || {}).op !== live.op
+            readonly property var live: root.liveRows[index] || modelData
+            readonly property bool first: index === 0 || (root.liveRows[index - 1] || {}).op !== live.op
             readonly property bool actions: root.headings && (root.actionOperations === null || root.actionOperations.includes(live.op))
             readonly property bool lone: entry.actions && entry.first && (root.inlineActions || (!root.alwaysHeadings && root.count(live.op) === 1))
                                          && live.type !== 2 && live.type !== 3 && live.kind !== "file"

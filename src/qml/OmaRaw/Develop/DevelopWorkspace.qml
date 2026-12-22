@@ -102,6 +102,7 @@ Item {
         if (backend.currentId > 0 && visible) {
             const info = backend.info(backend.currentId)
             engine.load(info.path, info.variant)
+            engine.prepareAhead(backend.neighbours())
             // Already open and rendered (Output had it): nothing will turn
             // busy, so the first edit is asked for here, before any of yours.
             Qt.callLater(() => { if (root.visible && !engine.busy) backend.giveFirstEdit() })

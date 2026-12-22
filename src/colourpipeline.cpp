@@ -1,4 +1,5 @@
 #include "colourpipeline.h"
+#include "parallelrows.h"
 #include "colourbridge.h"
 #include <OpenColorIO/OpenColorIO.h>
 #include <oma/gpu/pipeline.h>
@@ -82,9 +83,11 @@ QStringList viewNames(const OCIO::ConstConfigRcPtr &c, const QString &display) {
 void apply(float *pixels, int w, int h, qsizetype stride, const OCIO::ConstCPUProcessorRcPtr &cpu) {
     // Three channels with a four-float pixel stride: alpha is coverage and
     // remains unchanged even if a user configuration contains alpha ops.
-    OCIO::PackedImageDesc desc(pixels, w, h, 3, OCIO::BIT_DEPTH_F32,
-                               sizeof(float), 4 * sizeof(float), stride);
-    cpu->apply(desc);
+    parallelRows(h, [&](int first, int rows) {
+        OCIO::PackedImageDesc desc(reinterpret_cast<char *>(pixels) + first * stride, w, rows, 3, OCIO::BIT_DEPTH_F32,
+                                   sizeof(float), 4 * sizeof(float), stride);
+        cpu->apply(desc);
+    });
 }
 QImage apply(QImage out, const OCIO::ConstCPUProcessorRcPtr &cpu) {
     if (!out.isNull()) apply(reinterpret_cast<float *>(out.bits()), out.width(), out.height(), out.bytesPerLine(), cpu);
@@ -309,7 +312,20 @@ QImage ColourPipeline::srgb(const QImage &image) {
     out.setColorSpace(QColorSpace::SRgb);
     return out;
 }
-QImage ColourPipeline::srgb8(const QImage &image) { return srgb(image).convertToFormat(QImage::Format_ARGB32); }
+QImage ColourPipeline::argb32(const QImage &image) {
+    if (image.isNull() || image.format() != QImage::Format_RGBA32FPx4) return image.convertToFormat(QImage::Format_ARGB32);
+    QImage out(image.size(), QImage::Format_ARGB32);
+    if (out.isNull()) return out;
+    uchar *to = out.bits();
+    const qsizetype stride = out.bytesPerLine();
+    parallelRows(image.height(), [&](int first, int rows) {
+        const QImage band = QImage(image.constScanLine(first), image.width(), rows, image.bytesPerLine(), image.format()).convertToFormat(QImage::Format_ARGB32);
+        for (int y = 0; y < rows; ++y) std::memcpy(to + (first + y) * stride, band.constScanLine(y), size_t(image.width()) * 4);
+    });
+    out.setColorSpace(image.colorSpace());
+    return out;
+}
+QImage ColourPipeline::srgb8(const QImage &image) { return argb32(srgb(image)); }
 QImage ColourPipeline::present(const QImage &image) const {
     try {
         auto s = state();
@@ -318,7 +334,10 @@ QImage ColourPipeline::present(const QImage &image) const {
         QImage out;
         std::shared_ptr<oma::gpu::Context> gpu;
         { QMutexLocker lock(&m_mutex); gpu = m_gpu; }
-        if (gpu && m_gpuEnabled && qgetenv("OMA_GPU").toLower() != "cpu") {
+        // Up to a screenful, the cores finish before a trip to the graphics
+        // card and back would, and a sleeping one is left asleep.
+        const bool large = qint64(input.width()) * input.height() > 8'000'000;
+        if (large && gpu && m_gpuEnabled && qgetenv("OMA_GPU").toLower() != "cpu") {
             const oma::gpu::ImageView view{input.width(), input.height(), reinterpret_cast<const float *>(input.constBits()), size_t(input.bytesPerLine())};
             auto result = gpu->runAdaptive(view, s->gpuPipeline);
             auto storage = std::make_unique<oma::gpu::Image>(std::move(result.image));
