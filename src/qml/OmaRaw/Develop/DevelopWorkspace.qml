@@ -69,6 +69,8 @@ Item {
     function toggleCrop() { if (engine.imageId >= 0) engine.cropMode = !engine.cropMode }
     // Escape: back from Masks or Retouch to the sections. False when neither was open.
     function leaveTool() { if (pickChannel >= 0) { pickChannel = -1; return true }; if (engine.ai.mode !== "") { engine.ai.cancel(); return true }; if (penMode) { penEditor.cancel(); return true }; return right.leaveTool() }
+    function canDeleteSelected() { return right.group === "Retouch" && engine.activeSpot >= 0 || right.group === "Local" && engine.activeLocal >= 0 }
+    function deleteSelected() { if (right.group === "Retouch") engine.removeSpot(engine.activeSpot); else engine.removeLocal(engine.activeLocal) }
     function saveModulePreset(operation, label) { presets.openModulePreset(operation, label) }
     function compareOriginal() {
         if (engine.imageId < 0) return
