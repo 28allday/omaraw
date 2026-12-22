@@ -112,6 +112,7 @@ prepare() {
   patch -d "$srcdir/darktable-$_dt" -p1 < "$srcdir/omaraw-$pkgver/patches/darktable-omaraw-digital-film.patch"
   patch -d "$srcdir/darktable-$_dt" -p1 < "$srcdir/omaraw-$pkgver/patches/darktable-omaraw-workflow-restore.patch"
   patch -d "$srcdir/darktable-$_dt" -p1 < "$srcdir/omaraw-$pkgver/patches/darktable-omaraw-working-cache.patch"
+  patch -d "$srcdir/darktable-$_dt" -p1 < "$srcdir/omaraw-$pkgver/patches/darktable-omaraw-grain.patch"
   cp "$srcdir/omaraw-$pkgver/src/engine/imagematch.c" "$srcdir/darktable-$_dt/src/iop/omarawmatch.c"
   cp "$srcdir/omaraw-$pkgver/src/imagematchmath.h" "$srcdir/darktable-$_dt/src/common/imagematchmath.h"
   cp "$srcdir/omaraw-$pkgver/src/creativeprofiledata.h" "$srcdir/darktable-$_dt/src/common/creativeprofiledata.h"
