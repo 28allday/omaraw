@@ -237,30 +237,7 @@ void Backend::setCreator(const QString &text, int id) {
     setStatus(tr("Creator set on %1 photo%2").arg(t.size()).arg(t.size() == 1 ? "" : "s"));
 }
 
-QVariantMap Backend::selectionSummary() const {
-    QVariantMap m;
-    const QVector<int> t = targets(0);
-    m[QStringLiteral("count")] = t.size();
-    QString copyright, creator, label, title, caption; int rating = 0;
-    bool cMixed = false, crMixed = false, lMixed = false, rMixed = false, tMixed = false, capMixed = false;
-    for (int i = 0; i < t.size(); ++i) {
-        const AssetRecord r = m_catalog.asset(t[i]);
-        if (i == 0) { copyright = r.copyright; creator = r.creator; label = r.label; rating = r.rating; title = r.title; caption = r.caption; continue; }
-        if (r.title != title) tMixed = true;
-        if (r.caption != caption) capMixed = true;
-        if (r.copyright != copyright) cMixed = true;
-        if (r.creator != creator) crMixed = true;
-        if (r.label != label) lMixed = true;
-        if (r.rating != rating) rMixed = true;
-    }
-    m[QStringLiteral("copyright")] = cMixed ? QString() : copyright; m[QStringLiteral("copyrightMixed")] = cMixed;
-    m[QStringLiteral("title")] = tMixed ? QString() : title; m[QStringLiteral("titleMixed")] = tMixed;
-    m[QStringLiteral("caption")] = capMixed ? QString() : caption; m[QStringLiteral("captionMixed")] = capMixed;
-    m[QStringLiteral("creator")] = crMixed ? QString() : creator; m[QStringLiteral("creatorMixed")] = crMixed;
-    m[QStringLiteral("label")] = lMixed ? QString() : label; m[QStringLiteral("labelMixed")] = lMixed;
-    m[QStringLiteral("rating")] = rMixed ? 0 : rating; m[QStringLiteral("ratingMixed")] = rMixed;
-    return m;
-}
+QVariantMap Backend::selectionSummary() const { return m_catalog.sharedFields(targets(0)); }
 
 // ── stacks ──────────────────────────────────────────────────────────────
 

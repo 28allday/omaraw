@@ -12,6 +12,7 @@ import OmaRaw.Output
 // workspace bar, one workspace at a time, status bar. Layout persists.
 C.ApplicationWindow {
     id: win
+    Binding { target: Theme; property: "displayScale"; value: Math.max(1, Screen.devicePixelRatio) }
     visible: true
     width: 1600; height: 960
     minimumWidth: 1280; minimumHeight: 720

@@ -20,14 +20,18 @@ Rectangle {
     property var devices: []
     property var collapsed: ({})
     property var menuKeyword: ({})
-    function reload() {
-        sections = backend.catalogSections()
-        folders = backend.folderTree()
-        albums = backend.albums().filter(a => a.name !== "__quick")
-        smart = backend.smartAlbums()
-        imports = backend.recentImports()
-        keywords = backend.keywordTree()
-        devices = backend.devices()
+    function reload() { backend.readSidebar() }
+    Connections {
+        target: backend
+        function onSidebarRead(lists) {
+            if (lists.sections) root.sections = lists.sections
+            if (lists.folders) root.folders = lists.folders
+            if (lists.albums) root.albums = lists.albums.filter(a => a.name !== "__quick")
+            if (lists.smart) root.smart = lists.smart
+            if (lists.imports) root.imports = lists.imports
+            if (lists.keywords) root.keywords = lists.keywords
+            if (lists.devices) root.devices = lists.devices
+        }
     }
     // Keyword rows collapse like folders; their keys are prefixed so a
     // keyword and a folder of the same name never share a state.

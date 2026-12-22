@@ -33,10 +33,10 @@ Item {
         fillMode: Image.PreserveAspectFit
 
         // Rasterise at device pixels so strokes stay crisp on a hidpi output.
-        readonly property real dpr: Screen.devicePixelRatio > 0
-                                    ? Screen.devicePixelRatio : 1
-        sourceSize.width: root.size * dpr
-        sourceSize.height: root.size * dpr
+        // The scale is read once for the window: asking the screen from each of
+        // a thousand icons made every one slower to add and to remove.
+        sourceSize.width: root.size * Theme.displayScale
+        sourceSize.height: root.size * Theme.displayScale
 
         source: root.shape === "" ? "" :
             "data:image/svg+xml;utf8," + encodeURIComponent(

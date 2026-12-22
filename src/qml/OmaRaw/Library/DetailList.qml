@@ -87,7 +87,9 @@ Rectangle {
                 id: list
                 width: parent.width
                 height: parent.height - Theme.hRow - Theme.s1
-                model: assets
+                // Filled only on screen, and opened at the current photo.
+                model: root.visible ? assets : null
+                onCountChanged: Qt.callLater(() => { const at = assets.rowOf(backend.currentId); if (at >= 0) positionViewAtIndex(at, ListView.Contain) })
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 C.ScrollBar.vertical: ScrollBar { }

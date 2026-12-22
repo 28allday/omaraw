@@ -171,7 +171,7 @@ void Backend::refresh(bool preservePosition) {
     QVector<int> ids = m_catalog.assetIds(where, binds, order);
     if (m_aiFocusId && m_catalog.asset(m_aiFocusId).id && !ids.contains(m_aiFocusId))
         ids.prepend(m_aiFocusId);
-    m_browseWhere = where; m_browseBinds = binds;
+    m_browseWhere = where; m_browseBinds = binds; m_browseOrder = order;
     const QSet<int> visible(ids.cbegin(), ids.cend());
     int replacement = ids.isEmpty() ? 0 : ids.first();
     if (preservePosition && m_currentId && !visible.contains(m_currentId)) {
@@ -274,7 +274,8 @@ void Backend::setSource(const QString &kind, int id) {
     refresh();
 }
 
-QVariantList Backend::catalogSections() const {
+QVariantList Backend::catalogSections() const { return sectionsOf(m_catalog); }
+QVariantList Backend::sectionsOf(const Catalog &catalog) {
     auto row = [](const QString &kind, const QString &name, const QString &icon, int count, bool enabled = true) {
         QVariantMap m;
         m[QStringLiteral("kind")] = kind; m[QStringLiteral("name")] = name;
@@ -283,26 +284,26 @@ QVariantList Backend::catalogSections() const {
         return m;
     };
     QVariantList out;
-    if (!m_catalog.isOpen()) return out;
+    if (!catalog.isOpen()) return out;
     QVariantList b;
-    out << row(QStringLiteral("all"), tr("All Photographs"), QStringLiteral("images"), m_catalog.count(QStringLiteral("flag<>-1")));
+    out << row(QStringLiteral("all"), tr("All Photographs"), QStringLiteral("images"), catalog.count(QStringLiteral("flag<>-1")));
     int quick = 0;
-    for (const QVariant &a : m_catalog.albums(false))
+    for (const QVariant &a : catalog.albums(false))
         if (a.toMap().value(QStringLiteral("name")).toString() == QLatin1String("__quick"))
             quick = a.toMap().value(QStringLiteral("count")).toInt();
     out << row(QStringLiteral("quick"), tr("Quick Collection"), QStringLiteral("plus"), quick);
     out << row(QStringLiteral("previousImport"), tr("Previous Import"), QStringLiteral("download"),
-               m_catalog.count(Backend::whereFor(QStringLiteral("previousImport"), 0, {}, 0, {}, {}, b)));
+               catalog.count(Backend::whereFor(QStringLiteral("previousImport"), 0, {}, 0, {}, {}, b)));
     b.clear();
     out << row(QStringLiteral("recentEdited"), tr("Recently Edited"), QStringLiteral("clock"),
-               m_catalog.count(QStringLiteral("edited=1 AND flag<>-1")));
+               catalog.count(QStringLiteral("edited=1 AND flag<>-1")));
     out << row(QStringLiteral("recentAdded"), tr("Recently Added"), QStringLiteral("clock"),
-               m_catalog.count(Backend::whereFor(QStringLiteral("recentAdded"), 0, {}, 0, {}, {}, b)));
+               catalog.count(Backend::whereFor(QStringLiteral("recentAdded"), 0, {}, 0, {}, {}, b)));
     b.clear();
-    const int exported = m_catalog.count(Backend::whereFor(QStringLiteral("recentExported"), 0, {}, 0, {}, {}, b));
+    const int exported = catalog.count(Backend::whereFor(QStringLiteral("recentExported"), 0, {}, 0, {}, {}, b));
     if (exported) out << row(QStringLiteral("recentExported"), tr("Recently Exported"), QStringLiteral("upload"), exported);
-    out << row(QStringLiteral("rejected"), tr("Rejected"), QStringLiteral("x"), m_catalog.count(QStringLiteral("flag=-1")));
-    const int offline = m_catalog.count(QStringLiteral("folder_id IN (SELECT id FROM folders WHERE online=0)"));
+    out << row(QStringLiteral("rejected"), tr("Rejected"), QStringLiteral("x"), catalog.count(QStringLiteral("flag=-1")));
+    const int offline = catalog.count(QStringLiteral("folder_id IN (SELECT id FROM folders WHERE online=0)"));
     if (offline) out << row(QStringLiteral("offline"), tr("Offline"), QStringLiteral("unplug"), offline);
     return out;
 }
@@ -320,20 +321,63 @@ int Backend::createAlbum(const QString &name, int parentId) {
     return id;
 }
 
-QVariantList Backend::albums() const {
+QVariantList Backend::albums() const { return albumsOf(m_catalog, m_thumbEdge); }
+QVariantList Backend::albumsOf(const Catalog &catalog, int thumbEdge) {
     QVariantList out;
-    for (const QVariant &v : m_catalog.albums(false)) {
+    for (const QVariant &v : catalog.albums(false)) {
         QVariantMap m = v.toMap();
         int cover = m.value(QStringLiteral("cover")).toInt();
-        AssetRecord r = cover ? m_catalog.asset(cover) : AssetRecord();
+        AssetRecord r = cover ? catalog.asset(cover) : AssetRecord();
         if (!r.id) {
-            const QVector<int> first = m_catalog.albumOrder(m.value(QStringLiteral("id")).toInt());
-            if (!first.isEmpty()) r = m_catalog.asset(first.first());
+            const QVector<int> first = catalog.albumOrder(m.value(QStringLiteral("id")).toInt());
+            if (!first.isEmpty()) r = catalog.asset(first.first());
         }
-        m[QStringLiteral("thumb")] = r.id ? Thumbnailer::sourceFor(r.path, r.mtime, m_thumbEdge, r.editRev, r.variant) : QString();
+        m[QStringLiteral("thumb")] = r.id ? Thumbnailer::sourceFor(r.path, r.mtime, thumbEdge, r.editRev, r.variant) : QString();
         out << m;
     }
     return out;
+}
+
+// Counting a large catalog for every row of the sidebar takes longer than the
+// edit that asked for it, so it happens elsewhere and arrives when it is done.
+void Backend::readSidebar() {
+    if (m_sidebarReading) { m_sidebarAgain = true; return; }
+    if (!m_catalog.isOpen()) {
+        m_sidebar.clear(); m_sidebarPath.clear();
+        QVariantMap none;
+        for (const char *list : {"sections", "folders", "albums", "smart", "imports", "keywords"}) none.insert(QLatin1String(list), QVariantList());
+        none.insert(QStringLiteral("devices"), devices());
+        emit sidebarRead(none);
+        return;
+    }
+    m_sidebarReading = true;
+    m_sidebarPool.start([this, path = m_catalog.path(), edge = m_thumbEdge] {
+        QVariantMap lists;
+        {
+            Catalog catalog(QStringLiteral("sidebar"));
+            if (catalog.openForReading(path)) {
+                lists[QStringLiteral("sections")] = sectionsOf(catalog);
+                lists[QStringLiteral("folders")] = catalog.folderTree();
+                lists[QStringLiteral("albums")] = albumsOf(catalog, edge);
+                lists[QStringLiteral("smart")] = catalog.albums(true);
+                lists[QStringLiteral("imports")] = catalog.recentImports();
+                lists[QStringLiteral("keywords")] = catalog.keywordTree();
+            }
+        }
+        lists[QStringLiteral("devices")] = devices();
+        QMetaObject::invokeMethod(this, [this, path, lists] {
+            m_sidebarReading = false;
+            const bool again = std::exchange(m_sidebarAgain, false);
+            if (path != m_catalog.path()) { readSidebar(); return; }
+            // Only what is different: a list that is set again rebuilds its rows.
+            QVariantMap changed;
+            for (auto it = lists.cbegin(); it != lists.cend(); ++it)
+                if (m_sidebarPath != path || m_sidebar.value(it.key()) != it.value()) changed.insert(it.key(), it.value());
+            m_sidebar = lists; m_sidebarPath = path;
+            if (!changed.isEmpty()) emit sidebarRead(changed);
+            if (again) readSidebar();
+        }, Qt::QueuedConnection);
+    });
 }
 
 bool Backend::setAlbumCover(int albumId, int assetId) {
@@ -826,9 +870,12 @@ QVector<int> Backend::targets(int id) const {
 
 // ── culling ─────────────────────────────────────────────────────────────
 
-void Backend::refreshAfterCull(int id) {
+void Backend::refreshAfterCull(int id, const QString &field) {
     const int previous = m_currentId;
-    refresh(true);
+    // What is listed, and in what order, only depends on the field when it is
+    // sorted or filtered by it.
+    if (m_browseOrder.contains(field) || m_browseWhere.contains(field)) refresh(true);
+    else refreshCounts();
     // Filtering already advanced off a photo that left the view.
     if (m_currentId == previous) advanceAfterCull(id);
 }
@@ -841,7 +888,7 @@ void Backend::setRating(int rating, int id) {
     m_model.invalidate(t);
     emit selectionChanged();
     setStatus(rating ? tr("%1 star%2").arg(rating).arg(rating == 1 ? "" : "s") : tr("Unrated"));
-    refreshAfterCull(id);
+    refreshAfterCull(id, QStringLiteral("rating"));
 }
 
 void Backend::setFlag(int flag, int id) {
@@ -851,7 +898,7 @@ void Backend::setFlag(int flag, int id) {
     m_model.invalidate(t);
     emit selectionChanged();
     setStatus(flag > 0 ? tr("Picked") : flag < 0 ? tr("Rejected") : tr("Unflagged"));
-    refreshAfterCull(id);
+    refreshAfterCull(id, QStringLiteral("flag"));
 }
 
 void Backend::toggleFlag(int flag, int id) {
@@ -868,7 +915,7 @@ void Backend::setLabel(const QString &label, int id) {
     syncSidecars(t);
     m_model.invalidate(t);
     emit selectionChanged();
-    refreshAfterCull(id);
+    refreshAfterCull(id, QStringLiteral("label"));
 }
 
 void Backend::toggleLabel(const QString &label, int id) {

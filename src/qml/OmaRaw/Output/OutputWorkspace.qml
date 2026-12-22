@@ -198,7 +198,8 @@ Item {
     // [{path, variant, name}] — a variant exports as its own file.
     property var sourceItems: []
     readonly property int sourceCount: sourceItems.length
-    function refreshSource() { sourceItems = backend.exportItems(sourceMode === "shown") }
+    // Read when the page is open: it is a row for every photo in the catalog.
+    function refreshSource() { if (visible) sourceItems = backend.exportItems(sourceMode === "shown") }
     onSourceModeChanged: refreshSource()
 
     function applyPreset(i) {
@@ -213,7 +214,7 @@ Item {
         if (folder === "") folder = backend.localFile(StandardPaths.writableLocation(StandardPaths.PicturesLocation).toString()) + "/OmaRAW Export"
     }
     function loadCurrent() { if (backend.currentId > 0 && visible) { const info = backend.info(backend.currentId); engine.load(info.path, info.variant) } }
-    onVisibleChanged: loadCurrent()
+    onVisibleChanged: { loadCurrent(); refreshSource() }
     Connections {
         target: engine
         // The list arrives once the engine has probed its modules.

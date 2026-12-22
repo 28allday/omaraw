@@ -67,6 +67,8 @@ public:
     // Opening a catalog written by an older schema copies it first (see
     // backupTo); the copy's path is in lastBackup() afterwards.
     bool open(const QString &path);
+    // A second look at an open catalog from another thread: reads only.
+    bool openForReading(const QString &path);
     // A consistent copy of the open catalog (VACUUM INTO), WAL and all.
     bool backupTo(const QString &dest);
     // <catalog dir>/backups; backups are named <stem>-<kind>-<stamp>.db.
@@ -124,6 +126,11 @@ public:
     // flags < 0 leaves the stored edit flags alone.
     bool markEdited(int id, int flags = -1);
     AssetRecord asset(int id) const;
+    // Many at once, in the order given; those no longer there are left out.
+    QVector<AssetRecord> assets(const QVector<int> &ids) const;
+    QHash<int, QStringList> keywordsFor(const QVector<int> &ids) const;
+    // {count, <field>, <field>Mixed}: what these photos share.
+    QVariantMap sharedFields(const QVector<int> &ids) const;
     QVector<int> assetIds(const QString &whereSql = QString(),
                           const QVariantList &binds = QVariantList(),
                           const QString &orderSql = QStringLiteral("captured_at, filename")) const;

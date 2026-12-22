@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import OmaRaw.Ui
 
@@ -30,11 +31,15 @@ Rectangle {
     }
     TapHandler { onTapped: backend.toggleStack(root.assetId) }
     HoverHandler { id: stackHover }
-    Tooltip {
-        text: root.expanded ? qsTr("Collapse the stack") : qsTr("Expand the stack")
-        description: root.expanded && root.isTop ? qsTr("The top of this stack of %1; it stands for the rest when collapsed.").arg(root.stackCount)
-                   : root.expanded ? qsTr("Photo %1 of %2 in this stack.").arg(root.stackPos + 1).arg(root.stackCount)
-                   : qsTr("%1 photos are stacked here; the top one stands for the rest.").arg(root.stackCount)
-        visible: stackHover.hovered
+    Loader {
+        active: stackHover.hovered
+        sourceComponent: Tooltip {
+            parent: root
+            text: root.expanded ? qsTr("Collapse the stack") : qsTr("Expand the stack")
+            description: root.expanded && root.isTop ? qsTr("The top of this stack of %1; it stands for the rest when collapsed.").arg(root.stackCount)
+                       : root.expanded ? qsTr("Photo %1 of %2 in this stack.").arg(root.stackPos + 1).arg(root.stackCount)
+                       : qsTr("%1 photos are stacked here; the top one stands for the rest.").arg(root.stackCount)
+            visible: stackHover.hovered
+        }
     }
 }
