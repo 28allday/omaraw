@@ -14,6 +14,9 @@ C.ToolTip {
 
     delay: Theme.tooltipDelay
     padding: 0
+    // Only to be read: a click on the control under a tip that is fading out
+    // belongs to that control.
+    enabled: false
 
     // Beside the control, on the side towards the middle of the window, never
     // over it: a tip in a side dock opens over the picture instead of on the
