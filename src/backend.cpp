@@ -192,6 +192,7 @@ Backend::Backend(QObject *parent) : QObject(parent), m_catalog(catalogConnection
 }
 
 Backend::~Backend() {
+    m_sidebarPool.waitForDone();
     stopAutoTags();
     cancelImportPreview();
     if (m_pathListingCancel) m_pathListingCancel->store(true);

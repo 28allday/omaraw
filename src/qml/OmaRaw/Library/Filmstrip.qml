@@ -42,7 +42,8 @@ Rectangle {
         anchors.bottomMargin: Theme.s2 + scrollBar.height
         orientation: ListView.Horizontal
         clip: true
-        model: assets
+        // Each workspace has its own; only the one on screen is kept filled.
+        model: root.visible ? assets : null
         spacing: Theme.s1
         boundsBehavior: Flickable.StopAtBounds
         function revealCurrent() {

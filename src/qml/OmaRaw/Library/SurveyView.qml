@@ -7,8 +7,14 @@ import OmaRaw.Ui
 Rectangle {
     id: root
     color: Theme.pasteboard
-    property var ids: backend.selectedIds()
-    Connections { target: backend; function onSelectionChanged() { root.ids = backend.selectedIds() } }
+    // Only while on screen: a tile is a whole preview, and Select All in a
+    // large catalog made one for every photo behind the grid.
+    readonly property int most: 100
+    property var ids: []
+    function load() { root.ids = visible ? backend.selectedIds().slice(0, most) : [] }
+    onVisibleChanged: load()
+    Component.onCompleted: load()
+    Connections { target: backend; enabled: root.visible; function onSelectionChanged() { root.load() } }
     readonly property int n: ids.length
     readonly property int cols: n <= 1 ? 1 : n <= 2 ? 2 : n <= 6 ? 3 : n <= 12 ? 4 : 5
     readonly property int rows: Math.max(1, Math.ceil(n / cols))
@@ -44,6 +50,18 @@ Rectangle {
                 // from the selection, which emptied the survey by surprise (#29).
                 TapHandler { onTapped: backend.setCurrent(parent.modelData) }
             }
+        }
+    }
+    Rectangle {
+        visible: backend.selectedCount > root.n && root.n > 0
+        anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: Theme.s3
+        width: more.implicitWidth + Theme.s3 * 2; height: more.implicitHeight + Theme.s1 * 2
+        radius: Theme.rPanel; color: Theme.panelRaised
+        Text {
+            id: more
+            anchors.centerIn: parent
+            text: qsTr("First %1 of %2 selected").arg(root.n).arg(backend.selectedCount)
+            font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textSecondary
         }
     }
     EmptyState {

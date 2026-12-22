@@ -91,6 +91,16 @@ bool Catalog::open(const QString &path) {
     return true;
 }
 
+bool Catalog::openForReading(const QString &path) {
+    close();
+    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
+    m_db.setDatabaseName(path);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!m_db.open()) { m_error = m_db.lastError().text(); close(); return false; }
+    m_path = path;
+    return true;
+}
+
 bool Catalog::repairAiImports() {
     // Older AI saves created a one-photo import, replacing the whole shoot in
     // Previous Import. Rejoin those versions to the original's import without
@@ -721,6 +731,54 @@ static QString idList(const QVector<int> &ids) {
     QStringList s;
     for (int id : ids) s << QString::number(id);
     return s.join(QLatin1Char(','));
+}
+
+QVector<AssetRecord> Catalog::assets(const QVector<int> &ids) const {
+    QHash<int, AssetRecord> found;
+    found.reserve(ids.size());
+    for (int at = 0; at < ids.size(); at += 1000) {
+        QSqlQuery q(m_db);
+        q.setForwardOnly(true);
+        if (!q.exec(QStringLiteral("SELECT a.*, (SELECT COUNT(*) FROM assets b WHERE b.stack_id=a.stack_id) AS stack_count"
+                                   " FROM assets a WHERE a.id IN (%1)").arg(idList(ids.mid(at, 1000))))) { qWarning() << "assets:" << q.lastError().text(); continue; }
+        while (q.next()) { const AssetRecord r = readAsset(q); found.insert(r.id, r); }
+    }
+    QVector<AssetRecord> out;
+    out.reserve(ids.size());
+    for (int id : ids) if (const auto it = found.constFind(id); it != found.cend()) out << *it;
+    return out;
+}
+
+QHash<int, QStringList> Catalog::keywordsFor(const QVector<int> &ids) const {
+    QHash<int, QStringList> out;
+    for (int at = 0; at < ids.size(); at += 1000) {
+        QSqlQuery q(m_db);
+        q.setForwardOnly(true);
+        if (q.exec(QStringLiteral("SELECT ak.asset_id, k.name FROM keywords k JOIN asset_keywords ak ON ak.keyword_id=k.id"
+                                  " WHERE ak.asset_id IN (%1) ORDER BY k.name").arg(idList(ids.mid(at, 1000)))))
+            while (q.next()) out[q.value(0).toInt()] << q.value(1).toString();
+    }
+    return out;
+}
+
+QVariantMap Catalog::sharedFields(const QVector<int> &ids) const {
+    static const QStringList fields{QStringLiteral("copyright"), QStringLiteral("title"), QStringLiteral("caption"),
+                                    QStringLiteral("creator"), QStringLiteral("label"), QStringLiteral("rating")};
+    QVariantMap out;
+    out[QStringLiteral("count")] = ids.size();
+    QStringList columns;
+    for (const QString &f : fields) {
+        const QString value = f == QLatin1String("rating") ? QStringLiteral("COALESCE(rating,0)") : QStringLiteral("COALESCE(%1,'')").arg(f);
+        columns << QStringLiteral("MIN(%1), MAX(%1)").arg(value);
+    }
+    QSqlQuery q(m_db);
+    const bool read = !ids.isEmpty() && q.exec(QStringLiteral("SELECT %1 FROM assets WHERE id IN (%2)").arg(columns.join(QLatin1Char(',')), idList(ids))) && q.next();
+    for (int i = 0; i < fields.size(); ++i) {
+        const bool mixed = read && q.value(2 * i) != q.value(2 * i + 1), number = fields[i] == QLatin1String("rating");
+        out[fields[i]] = number ? QVariant(read && !mixed ? q.value(2 * i).toInt() : 0) : QVariant(read && !mixed ? q.value(2 * i).toString() : QString());
+        out[fields[i] + QStringLiteral("Mixed")] = mixed;
+    }
+    return out;
 }
 
 bool Catalog::setRating(const QVector<int> &ids, int rating) {

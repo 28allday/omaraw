@@ -1272,9 +1272,8 @@ QVariantList Backend::exportItems(bool shown) const {
     QVector<int> ids;
     if (shown) ids = m_model.ids();
     else { for (int id : m_model.ids()) if (m_selection.contains(id)) ids << id; }
-    for (int id : ids) {
-        const AssetRecord r = m_catalog.asset(id);
-        if (!r.id) continue;
+    const QHash<int, QStringList> keywords = m_catalog.keywordsFor(ids);
+    for (const AssetRecord &r : m_catalog.assets(ids)) {
         QVariantMap m;
         m[QStringLiteral("path")] = r.path;
         m[QStringLiteral("variant")] = r.variant;
@@ -1288,7 +1287,7 @@ QVariantList Backend::exportItems(bool shown) const {
         m[QStringLiteral("caption")] = r.caption;
         m[QStringLiteral("copyright")] = r.copyright;
         m[QStringLiteral("creator")] = r.creator;
-        m[QStringLiteral("keywords")] = m_catalog.keywordsFor(r.id);
+        m[QStringLiteral("keywords")] = keywords.value(r.id);
         // For the resize modes and the validation.
         m[QStringLiteral("width")] = r.width;
         m[QStringLiteral("height")] = r.height;

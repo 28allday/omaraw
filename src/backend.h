@@ -13,6 +13,7 @@
 #include "autotag.h"
 #include "metadata.h"
 
+#include <QThreadPool>
 #include <QFileSystemWatcher>
 #include <QImage>
 #include <QTimer>
@@ -311,6 +312,9 @@ public:
 
     // ── sources ────────────────────────────────────────────────────────
     Q_INVOKABLE void setSource(const QString &kind, int id = 0);
+    // Everything the sidebar lists, read in the background: sidebarRead()
+    // brings the lists that are different from last time.
+    Q_INVOKABLE void readSidebar();
     Q_INVOKABLE QVariantList catalogSections() const;
     Q_INVOKABLE QVariantList folderTree() const { return m_catalog.folderTree(); }
     // Keywords as a tree ("Travel/Italy/Venice" is three levels); a keyword
@@ -595,6 +599,7 @@ signals:
     void importPreviewReady(int request, const QVariantMap &preview, const QString &error);
     void workflowPresetsChanged();
     void catalogChanged();
+    void sidebarRead(const QVariantMap &lists);
     void sourceChanged();
     void filterChanged();
     void selectionChanged();
@@ -646,7 +651,12 @@ private:
     int m_folderListingRequest = 0;
     int m_firstEditChecked = 0;   // giveFirstEdit: the photo already looked at
     void refresh(bool preservePosition = false);
-    void refreshAfterCull(int id);
+    void refreshAfterCull(int id, const QString &field);
+    static QVariantList sectionsOf(const Catalog &catalog);
+    static QVariantList albumsOf(const Catalog &catalog, int thumbEdge);
+    bool m_sidebarReading = false, m_sidebarAgain = false;
+    QVariantMap m_sidebar;   // as last sent, for m_sidebarPath
+    QString m_sidebarPath;
     void refreshCounts();
     void followMovedFile(const QString &from, const QString &to);
     void finishMovedFile(const QString &from, const QString &to, const QString &error);
@@ -663,6 +673,7 @@ private:
     bool presetCaptureReady();
 
     Catalog m_catalog;
+    QThreadPool m_sidebarPool;
     AssetModel m_model;
     Importer m_importer;
     QTimer m_importRefresh;
@@ -679,7 +690,7 @@ private:
     QString m_filterFlag;
     QString m_filterLabel;
     QVariantMap m_filterExtra;
-    QString m_browseWhere;
+    QString m_browseWhere, m_browseOrder;
     QVariantList m_browseBinds;
     QStringList m_recentKeywords;
     QStringList m_favouritePresets, m_recentPresets;

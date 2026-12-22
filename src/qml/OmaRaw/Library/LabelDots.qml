@@ -45,10 +45,14 @@ Row {
             Accessible.checked: root.label === dot.modelData
             TapHandler { enabled: root.picker; onTapped: root.picked(parent.modelData) }
             HoverHandler { id: h; enabled: root.picker }
-            Tooltip {
-                text: root.labelText(dot.modelData)
-                description: root.label === dot.modelData ? qsTr("Click again to remove the label.") : qsTr("Colour-labels the photo, for sorting and filtering.")
-                visible: h.hovered
+            Loader {
+                active: h.hovered
+                sourceComponent: Tooltip {
+                    parent: dot
+                    text: root.labelText(dot.modelData)
+                    description: root.label === dot.modelData ? qsTr("Click again to remove the label.") : qsTr("Colour-labels the photo, for sorting and filtering.")
+                    visible: h.hovered
+                }
             }
         }
     }

@@ -11,6 +11,8 @@ import OmaRaw.Desktop
 // functional channel/label colours retain their meaning in both modes.
 QtObject {
     id: theme
+    // Device pixels to a unit, kept up to date by the main window.
+    property real displayScale: 1
 
     // ── Identity ────────────────────────────────────────────────────────────
     readonly property string appName: "OmaRAW"
