@@ -122,6 +122,29 @@ static void set_masks_dir_for(const char *library) {
     g_free(masks); g_free(dir);
 }
 
+// darktable answers a damaged database with a GTK dialog, which has no display
+// here and takes the whole app down. Opened for writing so that an edit cut
+// short last time is rolled back first.
+// Returns what is wrong, or NULL.
+static const char *database_problem(const char *path) {
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) return NULL;
+    sqlite3 *db = NULL; sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL);
+    const char *problem = NULL;
+    if (rc == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 2000);
+        rc = sqlite3_prepare_v2(db, "PRAGMA quick_check(1)", -1, &stmt, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+    }
+    if (((rc & 0xff) == SQLITE_ROW && g_strcmp0((const char *)sqlite3_column_text(stmt, 0), "ok"))
+        || (rc & 0xff) == SQLITE_CORRUPT || (rc & 0xff) == SQLITE_NOTADB)
+        problem = "The Develop edits database is damaged. Restore a catalog backup: %s";
+    else if ((rc & 0xff) == SQLITE_BUSY || (rc & 0xff) == SQLITE_LOCKED)
+        problem = "Another program is using the Develop edits database. Close it and start OmaRAW again: %s";
+    sqlite3_finalize(stmt); sqlite3_close(db);
+    return problem;
+}
+
 int oma_engine_init(const char *prefix, const char *configdir, const char *cachedir, const char *library) {
     if (g_inited) {
 #ifdef _OPENMP
@@ -138,6 +161,11 @@ int oma_engine_init(const char *prefix, const char *configdir, const char *cache
         return 0;
     }
     g_error[0] = 0;
+    const char *problem = database_problem(library);
+    if (problem) {
+        set_error(problem, library);
+        return -1;
+    }
     dt_omaraw_working_cache_callbacks(oma_working_alloc, oma_working_free, oma_working_prepare);
     char *datadir = g_strdup_printf("%s/share/darktable", prefix);
     char *moduledir = g_strdup_printf("%s/lib/darktable", prefix);
@@ -198,6 +226,9 @@ int oma_engine_init(const char *prefix, const char *configdir, const char *cache
         set_error("dt_init failed (%s)", "see stderr");
         return -1;
     }
+    // darktable keeps its undo journal in memory, so being killed during an
+    // edit can leave the database unreadable. On disk, the next start repairs it.
+    sqlite3_exec(dt_database_get(darktable.db), "PRAGMA journal_mode = TRUNCATE", NULL, NULL, NULL);
     // Opt-in per-module timings for reproducible Develop profiling.
     if (g_strcmp0(g_getenv("OMARAW_ENGINE_PROFILE"), "1") == 0)
         darktable.unmuted |= DT_DEBUG_PIPE | DT_DEBUG_PERF;
