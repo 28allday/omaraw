@@ -740,6 +740,9 @@ void Backend::dailyBackup() {
     if (!m_autoBackup || !m_catalog.isOpen()) return;
     if (importing() || (m_engine && !m_engine->maintenanceReady()
         && (m_engine->available() || QFileInfo::exists(CatalogBackup::engineLibrary(m_catalog.path()))))) return;
+    // A catalog brought from elsewhere: the engine's own settings, part of a
+    // backup, are made when it first starts. The next start makes the backup.
+    if (QFileInfo::exists(CatalogBackup::engineLibrary(m_catalog.path())) && !QFileInfo::exists(CatalogBackup::engineConfig(m_catalog.path()) + QStringLiteral("/data.db"))) return;
     const QString key = QStringLiteral("catalog/lastCompleteBackup/") + QString::fromLatin1(QCryptographicHash::hash(m_catalog.path().toUtf8(), QCryptographicHash::Sha256).toHex());
     const QDateTime last = QSettings().value(key).toDateTime();
     if (last.isValid() && last.secsTo(QDateTime::currentDateTime()) < 24 * 3600) return;
