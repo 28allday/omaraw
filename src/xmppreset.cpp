@@ -17,6 +17,12 @@ const QString crs = QStringLiteral("http://ns.adobe.com/camera-raw-settings/1.0/
 const QString rdf = QStringLiteral("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
 constexpr int maxDepth = 32, maxItems = 20000;
 
+// The engine's own strength for the same slider number. Full Shadows or
+// Highlights there leaves halos and solarised skies; its colour mixer counts
+// saturation twice and brightness eight times, so -50 was already grey.
+constexpr double kShadowsScale = 0.8, kHighlightsScale = 0.5;
+constexpr double kMixerSaturationScale = 1 / 200.0, kMixerBrightnessScale = 1 / 800.0;
+
 // The source editor's old format is a literal Lua table, not a program. Accept only
 // data, including quoted keys, numeric arrays, comments and escaped strings.
 class TableReader {
@@ -579,7 +585,8 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
             if (number(key, -100, 100, n) && enabled(key, "EnableColorAdjustments") && !atDefault(key, n, 0)) {
                 const QByteArray target = QByteArray(pair.second) + omaBands[i];
                 put("colorequal", target.constData(),
-                    QString::fromLatin1(pair.first) == "HueAdjustment" ? n * .3 : 1 + n / 100);
+                    QString::fromLatin1(pair.first) == "HueAdjustment" ? n * .3
+                    : 1 + n * (QString::fromLatin1(pair.first) == "SaturationAdjustment" ? kMixerSaturationScale : kMixerBrightnessScale));
                 out.converted << key + " → Colour mixer (approximate)";
             }
         }
@@ -736,8 +743,8 @@ void convertDevelop(const QVariantMap &fields, XmpPreset::Result &out, bool side
         const bool ok = (!fields.contains("Highlights2012") || number("Highlights2012", -100, 100, h))
                      && (!fields.contains("Shadows2012") || number("Shadows2012", -100, 100, sh));
         if (ok && (h != 0 || sh != 0) && enabled("Highlights2012", "EnableBasicAdjustments")) {
-            put("shadhi", "highlights", h);
-            put("shadhi", "shadows", sh);
+            put("shadhi", "highlights", h * kHighlightsScale);
+            put("shadhi", "shadows", sh * kShadowsScale);
             out.converted << "Highlights/Shadows → Shadows and highlights (approximate)";
         }
     }
@@ -1057,8 +1064,8 @@ QVariantMap XmpPreset::cameraRawFrom(const QVariantList &values, const QVariantM
     crs["Exposure2012"] = text(std::clamp(live("exposure") ? get("exposure.exposure") - (raw ? 0.7 : 0) : 0.0, -5.0, 5.0), 2, true);
     const double contrast = live("sigmoid") && get("sigmoid.middle_grey_contrast") > 0 ? 100 * std::log2(get("sigmoid.middle_grey_contrast") / 1.5) : 0;
     crs["Contrast2012"] = QString::number(slider(contrast, -100, 100));
-    crs["Highlights2012"] = QString::number(live("shadhi") ? slider(get("shadhi.highlights"), -100, 100) : 0);
-    crs["Shadows2012"] = QString::number(live("shadhi") ? slider(get("shadhi.shadows"), -100, 100) : 0);
+    crs["Highlights2012"] = QString::number(live("shadhi") ? slider(get("shadhi.highlights") / kHighlightsScale, -100, 100) : 0);
+    crs["Shadows2012"] = QString::number(live("shadhi") ? slider(get("shadhi.shadows") / kShadowsScale, -100, 100) : 0);
     crs["Whites2012"] = QStringLiteral("0");
     crs["Blacks2012"] = QString::number(live("exposure") ? slider(get("exposure.black") / -0.0002, -100, 100) : 0);
     crs["Clarity2012"] = QString::number(live("bilat") ? slider(get("bilat.detail") * 100, -100, 100) : 0);
@@ -1083,8 +1090,8 @@ QVariantMap XmpPreset::cameraRawFrom(const QVariantList &values, const QVariantM
     for (int i = 0; i < 8; ++i) {
         const QString band = QString::fromLatin1(omaBands[i]), lr = QString::fromLatin1(lrBands[i]);
         crs["HueAdjustment" + lr] = QString::number(mixer ? slider(v.value("colorequal.hue_" + band) / .3, -100, 100) : 0);
-        crs["SaturationAdjustment" + lr] = QString::number(mixer ? slider((v.value("colorequal.sat_" + band, 1) - 1) * 100, -100, 100) : 0);
-        crs["LuminanceAdjustment" + lr] = QString::number(mixer ? slider((v.value("colorequal.bright_" + band, 1) - 1) * 100, -100, 100) : 0);
+        crs["SaturationAdjustment" + lr] = QString::number(mixer ? slider((v.value("colorequal.sat_" + band, 1) - 1) / kMixerSaturationScale, -100, 100) : 0);
+        crs["LuminanceAdjustment" + lr] = QString::number(mixer ? slider((v.value("colorequal.bright_" + band, 1) - 1) / kMixerBrightnessScale, -100, 100) : 0);
         crs["GrayMixer" + lr] = QString::number(mono ? slider(v.value("monochrome.mix_" + QString::fromLatin1(monoBands[i])) * 100, -100, 100) : 0);
     }
     // Detail and effects

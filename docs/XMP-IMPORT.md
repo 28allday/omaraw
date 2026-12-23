@@ -33,7 +33,7 @@ to avoid adding an unrelated colour effect from that module's default.
 | Saturation, Vibrance | Colour controls, scaled from percentage to module units; saturation also clears a prior monochrome chroma setting |
 | ConvertToGrayscale | Enables the Black and white converter when true; disables it when false |
 | GrayMixer (in black and white) | Eight Black and white mix bands (`value/100`), including zero resets. Export includes the converter state and all eight bands. Band responses differ, so appearance is approximate; the HSL values the source editor keeps but does not use in black and white are left out on import. |
-| HSL hue/saturation/luminance | Eight Colour mixer bands; hue uses `value × 0.3` degrees, saturation/brightness use `1 + value/100`. Aqua maps to cyan and Purple to lavender. Band shapes and colour math differ. |
+| HSL hue/saturation/luminance | Eight Colour mixer bands; hue uses `value × 0.3` degrees, saturation uses `1 + value/200` and brightness `1 + value/800`, since the engine applies them two and eight times. Aqua maps to cyan and Purple to lavender. Band shapes and colour math differ. |
 | Master point curve | 2–20 points, normalized from 0–255 into the linked RGB curve; a curve that stops short of 0 or 255 is held level to the end; curve stage/interpolation differ |
 | RGB point curves | Independent curves; missing channels start linear. With a non-linear master too, the master is folded into each colour's curve (the master first, then the colour, both as smooth splines), sampled at both curves' points |
 | Parametric curve | Tone regions, at the same four regions and strengths. Tone regions use the source editor's default splits (25/50/75); moved splits are reported |
@@ -45,7 +45,7 @@ to avoid adding an unrelated colour effect from that module's default.
 | GrainAmount | Grain strength, using OmaRAW's grain algorithm |
 | PostCropVignetteAmount | Vignette brightness × 0.01; other vignette properties are not translated |
 | Temperature / Tint | A RAW's white balance in kelvin, tint scaled from the source editor's ±150; "As Shot" keeps the camera's, "Auto" is reported |
-| Highlights2012 / Shadows2012 | Shadows and highlights, together, so the module's own defaults never act on the one not given |
+| Highlights2012 / Shadows2012 | Shadows and highlights, at × 0.5 and × 0.8, together, so the module's own defaults never act on the one not given |
 | Blacks2012 | Black level (small, opposite sign); Whites2012 is reported |
 | Clarity2012, Texture, Dehaze | Local contrast detail × 0.01, texture as given, dehaze × 0.01 |
 | LuminanceSmoothing | Noise reduction, Everything, strength value/50 with the detail slider kept |
