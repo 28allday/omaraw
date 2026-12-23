@@ -1,0 +1,66 @@
+--- a/src/librawspeed/decoders/DngDecoder.cpp
++++ b/src/librawspeed/decoders/DngDecoder.cpp
+@@ -563,6 +563,43 @@
+   return mRaw;
+ }
+ 
++// The common scaling assumes one mosaic plane. Linear RGB files have one black
++// level for each colour, and leaving them in tints and flattens the picture.
++bool DngDecoder::scalePlanes(const TiffIFD* raw) const {
++  if (!raw->hasEntry(TiffTag::BLACKLEVEL) || !mRaw->whitePoint)
++    return false;
++  if (raw->hasEntry(TiffTag::BLACKLEVELREPEATDIM)) {
++    const TiffEntry* repeat = raw->getEntry(TiffTag::BLACKLEVELREPEATDIM);
++    for (uint32_t i = 0; i < repeat->count; i++) {
++      if (repeat->getU32(i) != 1)
++        return false;
++    }
++  }
++  const TiffEntry* entry = raw->getEntry(TiffTag::BLACKLEVEL);
++  if (entry->count != 3)
++    return false;
++  const auto white = static_cast<float>(*mRaw->whitePoint);
++  std::array<float, 3> black;
++  std::array<float, 3> scale;
++  for (uint32_t c = 0; c < 3; c++) {
++    black[c] = entry->getFloat(c);
++    if (!(black[c] >= 0.0F) || black[c] >= white)
++      return false;
++    scale[c] = 65535.0F / (white - black[c]);
++  }
++  const auto img = mRaw->getU16DataAsCroppedArray2DRef();
++  for (int row = 0; row < img.croppedHeight; row++) {
++    for (int col = 0; col < img.croppedWidth; col++) {
++      const auto c = static_cast<size_t>(col % 3);
++      const float value =
++          (static_cast<float>(img(row, col)) - black[c]) * scale[c];
++      img(row, col) =
++          static_cast<uint16_t>(std::clamp(value + 0.5F, 0.0F, 65535.0F));
++    }
++  }
++  return true;
++}
++
+ void DngDecoder::handleMetadata(const TiffIFD* raw) {
+   // Crop
+   if (const Optional<iRectangle2D> aa = parseACTIVEAREA(raw))
+@@ -656,7 +693,8 @@
+       && !uncorrectedRawValues &&
+       raw->hasEntry(TiffTag::OPCODELIST2)) {
+     // We must apply black/white scaling
+-    mRaw->scaleBlackWhite();
++    if (!integerLinear || !scalePlanes(raw))
++      mRaw->scaleBlackWhite();
+ 
+     // Apply stage 2 codes
+     try {
+--- a/src/librawspeed/decoders/DngDecoder.h
++++ b/src/librawspeed/decoders/DngDecoder.h
+@@ -54,6 +54,7 @@
+   DngTilingDescription getTilingDescription(const TiffIFD* raw) const;
+   void decodeData(const TiffIFD* raw, uint32_t sample_format) const;
+   void handleMetadata(const TiffIFD* raw);
++  [[nodiscard]] bool scalePlanes(const TiffIFD* raw) const;
+   bool decodeMaskedAreas(const TiffIFD* raw) const;
+   bool decodeBlackLevels(const TiffIFD* raw) const;
+   void setBlack(const TiffIFD* raw) const;
