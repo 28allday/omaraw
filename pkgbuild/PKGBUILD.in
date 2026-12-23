@@ -126,6 +126,7 @@ prepare() {
   patch -d "$external/LibRaw" -p1 < "$srcdir/omaraw-$pkgver/patches/libraw-omaraw-r6iii.patch"
   patch -d "$external/rawspeed" -p1 < "$srcdir/omaraw-$pkgver/patches/rawspeed-omaraw-arw6.patch"
   patch -d "$external/rawspeed" -p1 < "$srcdir/omaraw-$pkgver/patches/rawspeed-omaraw-dng-jxl.patch"
+  patch -d "$external/rawspeed" -p1 < "$srcdir/omaraw-$pkgver/patches/rawspeed-omaraw-linear-black.patch"
   cp "$srcdir/omaraw-$pkgver/src/engine/dng_jxl.h" "$external/rawspeed/src/librawspeed/decompressors/omaraw_dng_jxl.h"
   # Source archives have no .git. Keep the tested engine version and year
   # independent of the build date or any surrounding application's checkout.
@@ -304,7 +305,7 @@ package() {
   printf 'engine_raw_fallback_patch_sha256=%s\n' "$(sha256sum "$app/patches/darktable-omaraw-raw-fallback.patch" | cut -d' ' -f1)" >> "$pkgdir/usr/share/doc/$pkgname/build-info"
   printf 'engine_preview_alignment_patch_sha256=%s\n' "$(sha256sum "$app/patches/darktable-omaraw-preview-alignment.patch" | cut -d' ' -f1)" >> "$pkgdir/usr/share/doc/$pkgname/build-info"
   printf 'libraw_r6iii_patch_sha256=%s\n' "$(sha256sum "$app/patches/libraw-omaraw-r6iii.patch" | cut -d' ' -f1)" >> "$pkgdir/usr/share/doc/$pkgname/build-info"
-  for notice in darktable-omaraw-creative-profile darktable-omaraw-enhanced-profile darktable-omaraw-dng-gain darktable-omaraw-colour-order darktable-omaraw-primaries darktable-omaraw-print-calibration darktable-omaraw-print-display darktable-omaraw-digital-film darktable-omaraw-workflow-restore darktable-omaraw-working-cache rawspeed-omaraw-dng-jxl; do
+  for notice in darktable-omaraw-creative-profile darktable-omaraw-enhanced-profile darktable-omaraw-dng-gain darktable-omaraw-colour-order darktable-omaraw-primaries darktable-omaraw-print-calibration darktable-omaraw-print-display darktable-omaraw-digital-film darktable-omaraw-workflow-restore darktable-omaraw-working-cache rawspeed-omaraw-dng-jxl rawspeed-omaraw-linear-black; do
     printf '%s_sha256=%s\n' "$notice" "$(sha256sum "$app/patches/$notice.patch" | cut -d' ' -f1)" >> "$pkgdir/usr/share/doc/$pkgname/build-info"
   done
   printf 'rawspeed_arw6_patch_sha256=%s\n' "$(sha256sum "$app/patches/rawspeed-omaraw-arw6.patch" | cut -d' ' -f1)" >> "$pkgdir/usr/share/doc/$pkgname/build-info"
