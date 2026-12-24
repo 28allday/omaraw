@@ -207,6 +207,8 @@ public:
     Q_INVOKABLE void resetShortcuts();
     // A pressed key + modifiers as the portable text a Shortcut takes ("Ctrl+Shift+K"); "" for a lone modifier.
     Q_INVOKABLE QString keyText(int key, int modifiers) const;
+    // While on, the next key pressed goes to keysCaptured and nowhere else.
+    Q_PROPERTY(bool capturingKeys MEMBER m_capturingKeys NOTIFY capturingKeysChanged)
     // The window registers its table's defaults ({id: keys}) so a menu can
     // show the keys in force for the item whose default it names.
     Q_INVOKABLE void registerShortcuts(const QVariantMap &defaults);
@@ -616,6 +618,8 @@ signals:
     void showLaunchScreenChanged();
     void hdrChanged();
     void shortcutsChanged();
+    void capturingKeysChanged();
+    void keysCaptured(const QString &keys);
     void accessibilityChanged();
     void colourCriticalChanged();
     void labelNamesChanged();
@@ -710,6 +714,7 @@ private:
     QVariantMap m_shortcutDefaults;   // id → default keys, from the window
     QVariantMap m_labelNames;
     bool eventFilter(QObject *watched, QEvent *event) override;
+    bool m_capturingKeys = false;
     void dailyBackup();
     QVariantList m_savedFilters;
     void advanceAfterCull(int id);
