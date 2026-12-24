@@ -2,7 +2,7 @@
 
 **Light & Tone** contains White balance, Highlight recovery, Light, Tone mapping, Film tone, Tone equalizer, RGB levels and Curves, in that order. Light keeps Exposure, Black level, Contrast, Shadows and Highlights together. Specialist tools are available through **Customise tools**. Texture, clarity and dehaze are in **Detail**.
 
-Exposure and Shadows & highlights keep their own status dot and **⋯** menu on their first slider row. Contrast shares the effect switch and adjustment presets in Colour → Vibrance & saturation. Double-click Contrast to reset just that slider. Resetting Exposure leaves Contrast and Shadows unchanged.
+Exposure and Shadows & highlights keep their own **⋯** menu on their first slider and a status dot on each row. Contrast shares the effect switch and adjustment presets in Colour → Vibrance & saturation. Double-click Contrast to reset just that slider. Resetting Exposure leaves Contrast and Shadows unchanged.
 
 White balance offers Temperature and Tint, **As shot**, **Auto**, and a neutral picker. Click something grey or white in the picture after choosing the picker. **Auto** above the workflow menu estimates exposure from linear light before film looks and tone curves, with a highlight limit. It sets a new exposure rather than adding another correction each time. Import provides the camera/default starting exposure; it does not run this scene estimate. Auto is a starting point: night scenes, bright snow and small subjects can still need manual adjustment.
 

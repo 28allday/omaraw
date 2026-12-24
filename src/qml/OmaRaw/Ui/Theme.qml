@@ -177,6 +177,9 @@ QtObject {
     readonly property int szSliderHandleActive: 12
     readonly property int szStatusDot: Math.round(8 * densityScale)
     readonly property int szIconHit: Math.round(24 * densityScale)
+    // Right margin of a heading's or a slider's switch, so all of them stand
+    // in one column.
+    readonly property int switchMargin: s3 - 2
     readonly property int szToolCell: Math.round(38 * densityScale)
     readonly property int szThumb: 40
     readonly property int wToolDock: 200

@@ -14,8 +14,9 @@ Item {
     // The engine adjustment behind it; "" leaves out the menu and the eye.
     property string operation: ""
     property bool on: true
-    property bool showStatus: operation !== ""
     property bool eyeEnabled: true
+    property bool showEye: operation !== ""
+    property string eyeTip: ""
     property string eyeName: "moduleEye_" + operation
     property bool saveEnabled: true
     property bool showReset: operation !== ""
@@ -92,9 +93,11 @@ Item {
         acceptedModifiers: Qt.AltModifier
         onTapped: root.resetAction()
     }
+    // A click on a disabled switch must not fold the tool.
+    MouseArea { anchors.fill: controls }
     Row {
         id: controls
-        anchors.right: parent.right; anchors.rightMargin: Theme.s3 - 2
+        anchors.right: parent.right; anchors.rightMargin: Theme.switchMargin
         anchors.bottom: parent.bottom
         spacing: 0
         IconButton {
@@ -118,19 +121,12 @@ Item {
         }
         EyeToggle {
             objectName: root.eyeName
-            visible: root.operation !== ""
+            visible: root.showEye
             enabled: root.eyeEnabled
             prominent: true
             opacity: !enabled ? Theme.disabledOpacity : 1
-            checked: root.on; text: root.text
-            onClicked: root.eyeClicked()
-        }
-        Item {
-            visible: root.showStatus && root.operation === ""
-            width: Theme.szIconHit; height: Theme.szIconHit
-            EffectDot { anchors.centerIn: parent; applied: root.on }
-            HoverHandler { id: statusHover }
-            Tooltip { text: root.text; description: root.on ? qsTr("Contains applied adjustments. Each adjustment has its own switch.") : qsTr("No adjustments in this tool are applied."); visible: statusHover.hovered }
+            checked: root.on; text: root.text; tip: root.eyeTip
+            onClicked: { checked = Qt.binding(() => root.on); root.eyeClicked() }
         }
     }
 }
