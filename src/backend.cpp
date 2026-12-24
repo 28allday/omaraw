@@ -423,6 +423,15 @@ int Backend::selectDuplicates() {
 void Backend::watchHoldKeys(QObject *app) { if (app) app->installEventFilter(this); }
 
 bool Backend::eventFilter(QObject *watched, QEvent *event) {
+    if (m_capturingKeys && event->type() == QEvent::ShortcutOverride) { event->accept(); return true; }
+    if (m_capturingKeys && event->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        event->accept();
+        // A modifier on its own waits for the key it goes with.
+        const QString keys = ke->isAutoRepeat() ? QString() : keyText(ke->key(), ke->modifiers());
+        if (!keys.isEmpty()) emit keysCaptured(keys);
+        return true;
+    }
     if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
         auto *ke = static_cast<QKeyEvent *>(event);
         if (!ke->isAutoRepeat() && (ke->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier) {

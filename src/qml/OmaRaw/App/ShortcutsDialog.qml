@@ -41,20 +41,16 @@ C.Popup {
     readonly property var shown: entries.filter(e => filter === "" || e.label.toLowerCase().indexOf(filter.toLowerCase()) >= 0 || keysOf(e).toLowerCase().indexOf(filter.toLowerCase()) >= 0)
     readonly property int overrideCount: shell ? Object.keys(backend.shortcutOverrides).length : 0
 
-    // The capture: while an id is being rebound this item holds focus and
-    // reads the next key; Escape cancels, Backspace unbinds.
-    Item {
-        id: catcher
-        focus: root.capturing !== ""
-        Keys.onPressed: event => {
-            if (root.capturing === "") return
-            event.accepted = true
-            if (event.key === Qt.Key_Escape) { root.capturing = ""; return }
-            if (event.key === Qt.Key_Backspace) { backend.setShortcut(root.capturing, ""); root.capturing = ""; return }
-            const t = backend.keyText(event.key, event.modifiers)
-            if (t === "") return
-            backend.setShortcut(root.capturing, t)
+    // The capture: while an id is being rebound the backend hands over the
+    // next key, whatever has the focus; Escape cancels, Backspace unbinds.
+    onCapturingChanged: backend.capturingKeys = capturing !== ""
+    Connections {
+        target: backend
+        function onKeysCaptured(keys) {
+            const id = root.capturing
             root.capturing = ""
+            if (id === "" || keys === "Esc") return
+            backend.setShortcut(id, keys === "Backspace" ? "" : keys)
         }
     }
 
@@ -141,7 +137,7 @@ C.Popup {
                                 description: row.modelData.readOnly ? qsTr("Hold this key while viewing a photo. Hold keys cannot be reassigned.") : qsTr("Click, then press the new keys. Backspace removes the shortcut; Escape cancels.") + (row.conflict ? qsTr("\nThese keys are also assigned to %1.").arg(row.conflict) : "")
                                 visible: keyHover.hovered && root.capturing === ""
                             }
-                            TapHandler { enabled: !row.modelData.readOnly; onTapped: { root.capturing = row.modelData.id; catcher.forceActiveFocus() } }
+                            TapHandler { enabled: !row.modelData.readOnly; onTapped: root.capturing = row.modelData.id }
                             Accessible.role: Accessible.Button
                             Accessible.name: qsTr("Shortcut for %1: %2").arg(row.modelData.label).arg(row.keys === "" ? qsTr("unbound") : row.keys)
                         }
