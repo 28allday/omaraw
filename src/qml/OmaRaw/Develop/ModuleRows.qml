@@ -18,6 +18,8 @@ Column {
     // Short, related adjustments share a card, with actions on their first row.
     property bool inlineActions: false
     property var actionOperations: null
+    // What else an adjustment's switch covers, by adjustment.
+    property var sharedTips: ({})
     signal savePresetRequested(string operation, string label)
     spacing: Theme.s1
     height: visible ? implicitHeight : 0
@@ -36,9 +38,12 @@ Column {
             readonly property bool first: index === 0 || (root.rows[index - 1] || {}).op !== live.op
             readonly property bool actions: root.headings && (root.actionOperations === null || root.actionOperations.includes(live.op))
             readonly property bool lone: entry.actions && entry.first && (root.inlineActions || (!root.alwaysHeadings && root.count(live.op) === 1))
-                                         && live.type !== 2 && live.type !== 3 && live.kind !== "file"
+                                         && plain
             readonly property string moduleName: Names.module(live.op, live.module)
             readonly property bool on: live.enabled || false
+            readonly property bool plain: live.type !== 2 && live.type !== 3 && live.kind !== "file"
+            // Beside every slider of a shared card, or beside a lone one.
+            readonly property bool switched: root.headings && plain && (root.inlineActions || lone)
             width: root.width
             BlockHeading {
                 visible: entry.actions && entry.first && !entry.lone
@@ -54,27 +59,26 @@ Column {
                 id: row
                 param: entry.live; width: parent.width
                 caption: entry.lone && Names.isGenericLabel(entry.live.op, entry.live.field, entry.live.label) ? entry.moduleName : ""
-                trailingReserve: entry.lone ? loneControls.width : 0
-                showOffIndicator: !entry.lone
-                Row {
-                    id: loneControls
+                trailingReserve: entry.lone ? loneActions.width : 0
+                figureInset: entry.switched ? eye.width + Theme.switchMargin - Theme.s3 : 0
+                ModuleActions {
+                    id: loneActions
                     visible: entry.lone
-                    // Beside the figure, on the slider's caption line.
-                    x: row.trailingX - width; y: 0
-                    spacing: 0
-                    ModuleActions {
-                        opacity: row.hovered || activeFocus ? 1 : 0
-                        operation: entry.lone ? entry.live.op : ""; title: entry.moduleName
-                        saveEnabled: root.saveEnabled
-                        onSavePresetRequested: (operation, label) => root.savePresetRequested(operation, label)
-                    }
-                    EyeToggle {
-                        objectName: entry.lone ? "moduleEye_" + entry.live.op : ""
-                        prominent: true
-                        height: Theme.hRow
-                        checked: entry.on; text: entry.moduleName
-                        onClicked: engine.setModuleEnabled(entry.live.op, !entry.on)
-                    }
+                    x: row.trailingX - width; y: row.trailingY
+                    opacity: row.hovered || activeFocus ? 1 : 0
+                    operation: entry.lone ? entry.live.op : ""; title: entry.moduleName
+                    saveEnabled: root.saveEnabled
+                    onSavePresetRequested: (operation, label) => root.savePresetRequested(operation, label)
+                }
+                EyeToggle {
+                    id: eye
+                    objectName: entry.switched && entry.first ? "moduleEye_" + entry.live.op : ""
+                    visible: entry.switched
+                    x: row.width - width - Theme.switchMargin; y: row.trailingY
+                    height: Theme.hRow
+                    checked: entry.on; text: entry.moduleName
+                    tip: root.sharedTips[entry.live.op] || ""
+                    onClicked: { checked = Qt.binding(() => entry.on); engine.setModuleEnabled(entry.live.op, !entry.on) }
                 }
             }
         }

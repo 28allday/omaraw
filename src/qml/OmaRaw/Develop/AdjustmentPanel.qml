@@ -169,6 +169,31 @@ Rectangle {
             return start !== undefined && (typeof p.value === "number" ? Math.abs(p.value - start) > 1e-6 : p.value !== start)
         })
     }
+    // One switch for a tool made of several adjustments. What it hides it
+    // remembers, by photo, so that showing the tool again brings back those
+    // and not one that was off before.
+    property var parked: ({})
+    function parkedFor(key, fallback) { const ops = parked[engine.imageId + ":" + key]; return ops || fallback }
+    function switchTogether(key, ops, on, fallback) {
+        const id = engine.imageId + ":" + key
+        let change = on.length > 0 ? on : parkedFor(key, fallback).filter(op => ops.includes(op))
+        // Never used: a lone adjustment comes on at its usual strength, like
+        // any other; several come on at zero, ready to be moved.
+        const fresh = change.length === 0
+        if (fresh) change = ops
+        const next = Object.assign({}, parked)
+        if (on.length > 0) next[id] = on; else delete next[id]
+        parked = next
+        engine.beginUndoGroup()
+        for (const op of change) {
+            const idle = fresh && ops.length > 1 ? engine.paramsFor(op).filter(p => p.idle !== undefined) : []
+            if (idle.length > 0) engine.applyValues([{op: op, enabled: true}].concat(idle.map(p => ({op: op, field: p.field, value: p.idle}))))
+            else engine.setModuleEnabled(op, on.length === 0)
+        }
+        engine.endUndoGroup()
+    }
+    readonly property bool regionsChanged: ["highlights", "lights", "darks", "shadows"].some(k => Math.abs(engine.parametric[k] || 0) > 1e-6)
+    readonly property bool labChanged: (engine.parametric.ab || []).some(c => bent(c))
     function helpPage(key) {
         const pages = {Prepare:"develop-prepare", Lens:"develop-lens", Basic:"develop-basic",
             Color:"develop-colour", Detail:"develop-detail", Effects:"develop-film"}
@@ -505,6 +530,7 @@ Rectangle {
                     readonly property bool raw: (engine.paramsVersion, engine.paramsFor("demosaic")).some(p => p.field === "demosaicing_method" && p.enabled === true)
                     available: raw && row !== undefined
                     moduleOn: row !== undefined && row.value > 0.5
+                    toggleEnabled: () => engine.applyValues([{op:"demosaic", field:"cs_enabled", value:moduleOn ? 0 : 1}, {op:"demosaic", field:"cs_radius", value:0}])
                     changed: row !== undefined && row.value !== row.def
                     CheckField {
                         objectName: "captureSharpening"
@@ -512,14 +538,15 @@ Rectangle {
                         text: qsTr("Capture sharpening")
                         tip: qsTr("Undoes the slight softness every lens and sensor adds, before other edits. Judge at 100%.")
                         checked: capture.moduleOn
-                        onClicked: { const was = capture.moduleOn; checked = Qt.binding(() => capture.moduleOn)
-                            engine.applyValues([{op:"demosaic", field:"cs_enabled", value:was ? 0 : 1}, {op:"demosaic", field:"cs_radius", value:0}]) }
+                        onClicked: { checked = Qt.binding(() => capture.moduleOn); capture.toggleEnabled() }
                     }
                 }
                 ToolCard {
                     controller: root; key: "airemove"; tab: "Prepare"; title: qsTr("AI object removal")
                     changed: root.moduleChanged("omarawrepair")
                     moduleOn: (engine.paramsVersion, engine.moduleEnabled("omarawrepair"))
+                    canSwitch: changed
+                    toggleEnabled: () => engine.setModuleEnabled("omarawrepair", !moduleOn)
                     AiPanel { kind: "remove"; develop: root.develop }
                 }
                 ModuleTool { controller: root; tab: "Lens"; operation: "flip" }
@@ -556,14 +583,22 @@ Rectangle {
                     }
                 }
                 ModuleTool { controller: root; tab: "Basic"; operation: "highlights"; specialist: true }
-                GroupedTool { controller: root; key: "light"; tab: "Basic"; title: qsTr("Light"); operations: ["exposure", "colorbalancergb", "shadhi"]; fields: ({colorbalancergb:["contrast"]}) }
+                GroupedTool { controller: root; key: "light"; tab: "Basic"; title: qsTr("Light"); operations: ["exposure", "colorbalancergb", "shadhi"]; fields: ({colorbalancergb:["contrast"]}); sharedTips: ({colorbalancergb: qsTr("Contrast shares its switch with Vibrance & saturation, so this hides or shows both.")}) }
                 ModuleTool { controller: root; tab: "Basic"; operation: "sigmoid"; specialist: true }
                 ModuleTool { controller: root; tab: "Basic"; operation: "filmicrgb"; specialist: true }
                 SpecialistTool { controller: root; key: "toneequal"; operation: key; tab: "Basic"; sourceGroup: "Basic" }
                 SpecialistTool { controller: root; key: "rgblevels"; operation: key; tab: "Basic"; sourceGroup: "Curve" }
                 ToolCard {
-                    controller: root; key: "curves"; tab: "Basic"; title: qsTr("Curves"); showStatus: true; moduleOn: engine.curve.enabled === true || engine.parametric.enabled === true; available: engine.curve.found === true || engine.parametric.found === true
-                    changed: (engine.curve.channels || []).some(c => root.bent(c)) || ["highlights", "lights", "darks", "shadows"].some(k => Math.abs(engine.parametric[k] || 0) > 1e-6)
+                    controller: root; key: "curves"; tab: "Basic"; title: qsTr("Curves"); available: engine.curve.found === true || engine.parametric.found === true
+                    readonly property bool rgbChanged: (engine.curve.channels || []).some(c => root.bent(c))
+                    // Tone regions and Lab colour are one adjustment underneath. While
+                    // Lab is in use, only the regions' own switch turns both off.
+                    readonly property var switchable: ["rgbcurve"].concat(root.labChanged ? [] : ["tonecurve"])
+                    readonly property var switchedOn: switchable.filter(op => (op === "rgbcurve" ? engine.curve : engine.parametric).enabled === true)
+                    readonly property var worthShowing: switchable.filter(op => op === "rgbcurve" ? rgbChanged : root.regionsChanged)
+                    changed: rgbChanged || root.regionsChanged
+                    moduleOn: switchedOn.length > 0
+                    toggleEnabled: () => root.switchTogether(key, switchable, switchedOn, worthShowing)
                     CurvePanel { width: parent.width; saveEnabled: root.develop !== null; onSavePresetRequested: (operation, label) => root.saveModulePreset(operation, label) }
                 }
                 SpecialistTool { controller: root; key: "primaries"; operation: key; tab: "Color"; sourceGroup: "Color" }
@@ -585,7 +620,7 @@ Rectangle {
                     ToolButton { x: Theme.s3; text: qsTr("Advanced"); showLabel: true; iconName: root.advancedTools.colorbalancergb ? "chevron-up" : "chevron-down"; onClicked: root.setAdvanced("colorbalancergb", !root.advancedTools.colorbalancergb) }
                 }
                 ToolCard {
-                    controller: root; key: "colorzones"; operation: key; tab: "Color"; title: qsTr("Colour mixer"); available: mixer.found
+                    controller: root; key: "colorzones"; operation: key; tab: "Color"; title: qsTr("Colour mixer"); available: mixer.found; moduleOn: mixer.moduleOn
                     ZonesPanel { id: mixer; embedded: true; open: true; width: parent.width }
                 }
                 ToolCard {
@@ -593,7 +628,11 @@ Rectangle {
                     SelectiveColourPanel { id: selective; embedded: true; open: true; width: parent.width }
                 }
                 ToolCard {
-                    controller: root; key: "lab"; tab: "Color"; title: qsTr("Lab colour"); showStatus: true; available: labCurves.found; changed: labCurves.changed; moduleOn: labCurves.moduleOn
+                    controller: root; key: "lab"; tab: "Color"; title: qsTr("Lab colour"); available: labCurves.found; changed: labCurves.changed; moduleOn: labCurves.moduleOn
+                    // On for Tone regions alone, the switch is theirs.
+                    canSwitch: changed || !root.regionsChanged
+                    switchTip: root.regionsChanged ? qsTr("Lab colour shares its switch with Tone regions in Curves, so this hides or shows both.") : ""
+                    toggleEnabled: () => engine.setModuleEnabled("tonecurve", !labCurves.moduleOn)
                     LabCurvePanel { id: labCurves; embedded: true; open: true; width: parent.width }
                     ToolButton { x: Theme.s3; text: qsTr("Reset Lab colour"); showLabel: true; iconName: "rotate-ccw"; enabled: labCurves.changed; onClicked: engine.resetLabColour() }
                 }

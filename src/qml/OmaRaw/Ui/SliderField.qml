@@ -51,11 +51,12 @@ Item {
     // dot), so the track below keeps the full width and lines up with its
     // neighbours.
     property real captionIndent: 0
-    readonly property real trailingX: offIndicator.visible ? offIndicator.x - Theme.s1 : resetButton.x
+    readonly property real trailingX: offLabel.visible ? offLabel.x - Theme.s1 : resetButton.x
+    // Stacked: room kept right of the figure for a caller's switch.
+    property real figureInset: 0
     // Shown in place of the figure while the control's adjustment is not
     // applied: a number there would claim an effect the picture does not have.
     property bool notApplied: false
-    property bool showOffIndicator: true
     // Whether the origin is a value worth going back to (a default, not
     // merely the low end of the range): enables the reset button.
     property bool resettable: resetOnDoubleClick
@@ -152,7 +153,7 @@ Item {
         id: caption
         text: root.label
         visible: root.label !== ""
-        width: root.stacked ? Math.max(0, Math.min(implicitWidth, parent.width - readout.width - resetButton.width - root.captionReserve - root.captionIndent - Theme.s2 - (offIndicator.visible ? offIndicator.width : 0))) : root.labelWidth
+        width: root.stacked ? Math.max(0, Math.min(implicitWidth, parent.width - readout.width - resetButton.width - root.captionReserve - root.captionIndent - Theme.s2 - root.figureInset - (offLabel.visible ? offLabel.width : 0))) : root.labelWidth
         height: root.stacked ? Theme.hRow : implicitHeight
         verticalAlignment: Text.AlignVCenter
         anchors.left: parent.left
@@ -330,13 +331,16 @@ Item {
         }
     }
 
-    Item {
-        id: offIndicator
-        visible: root.stacked && root.notApplied && root.showOffIndicator
-        anchors.right: parent.right
+    // Words, not a dot: a dot is always a switch.
+    Text {
+        id: offLabel
+        objectName: "sliderOff"
+        visible: root.stacked && root.notApplied
+        anchors.right: parent.right; anchors.rightMargin: root.figureInset + Theme.s1
         anchors.top: parent.top; height: Theme.hRow
-        width: Theme.szIconHit
-        EffectDot { anchors.centerIn: parent }
+        verticalAlignment: Text.AlignVCenter
+        text: qsTr("Off")
+        font.family: Theme.fontFamily; font.pixelSize: Theme.fsLabel; color: Theme.textMuted
     }
     function resetValue() {
         finishDelay.stop()
@@ -356,7 +360,7 @@ Item {
     Binding { target: readout; property: "value"; value: root.shownValue }
     ValueField {
         id: readout
-        anchors.right: parent.right
+        anchors.right: parent.right; anchors.rightMargin: root.stacked ? root.figureInset : 0
         anchors.verticalCenter: root.stacked ? undefined : parent.verticalCenter
         anchors.top: root.stacked ? parent.top : undefined
         height: root.stacked ? Theme.hRow : implicitHeight

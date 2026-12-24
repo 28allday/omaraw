@@ -16,8 +16,9 @@ Item {
     property string caption: ""
     // Room kept free at the right of the caption line, and where it ends.
     property real trailingReserve: 0
-    property bool showOffIndicator: true
+    property real figureInset: 0
     readonly property real trailingX: field.x + field.trailingX
+    readonly property real trailingY: field.y
     readonly property bool hovered: hh.hovered
     width: parent ? parent.width : 300
     readonly property bool isSlider: !isSwitch && !isFile && !isEnum
@@ -199,7 +200,7 @@ Item {
         stacked: true
         captionReserve: root.trailingReserve
         notApplied: root.moduleOff
-        showOffIndicator: root.showOffIndicator
+        figureInset: root.figureInset
         resetOnDoubleClick: true
         ownReset: true
         onResetRequested: { throttle.drop(); engine.resetParam(root.param.op, root.param.field) }

@@ -17,7 +17,8 @@ Column {
     property bool specialist: false
     property bool changed: operation !== "" && controller.moduleChanged(operation)
     property bool moduleOn: operation === "" || (engine.paramsVersion, engine.moduleEnabled(operation))
-    property bool showStatus: operation !== ""
+    property bool canSwitch: true
+    property string switchTip: ""
     property bool contributes: moduleOn && changed
     property var resetAction: () => engine.resetTool(root.key)
     property string resetTip: qsTr("Restores this tool's starting state. Other tools keep their edits. Undo brings this effect back.")
@@ -38,7 +39,9 @@ Column {
             text: root.title + (root.changed ? "  ·" : "")
             tip: root.tip + (root.changed ? " " + qsTr("This tool has edited settings.") : "")
             operation: root.operation; on: root.moduleOn
-            showStatus: root.showStatus
+            showEye: root.canSwitch && (root.operation !== "" || root.toggleEnabled !== null)
+            eyeName: "moduleEye_" + (root.operation || root.key); eyeTip: root.switchTip
+            eyeEnabled: engine.imageId >= 0
             showReset: true; resetName: "resetTool_" + root.key
             resetAction: root.resetAction; resetTip: root.resetTip
             collapsible: true; open: root.open
