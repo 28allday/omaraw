@@ -764,6 +764,7 @@ C.ApplicationWindow {
         MenuAction { visible: backend.customOrderAvailable; text: qsTr("Move Earlier in Album"); iconName: "chevron-left"; shortcut: "Ctrl+Left"; onTriggered: backend.moveInAlbum(-1) }
         MenuAction { visible: backend.customOrderAvailable; text: qsTr("Move Later in Album"); iconName: "chevron-right"; shortcut: "Ctrl+Right"; onTriggered: backend.moveInAlbum(1) }
         MenuAction { visible: backend.customOrderAvailable; text: qsTr("Set as Album Cover"); iconName: "image"; onTriggered: backend.setAlbumCover(backend.sourceId, backend.currentId) }
+        MenuAction { objectName: "photoRemoveFromAlbum"; visible: backend.customOrderAvailable; text: qsTr("Remove from Album"); iconName: "minus"; enabled: backend.selectedCount > 0; Accessible.description: qsTr("The photos stay in the catalog and on disk."); onTriggered: backend.removeSelectionFromAlbum(backend.sourceId) }
         C.MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.border } }
         ContextMenu {
             title: qsTr("Variants")

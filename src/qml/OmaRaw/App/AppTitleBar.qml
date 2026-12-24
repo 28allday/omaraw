@@ -172,6 +172,7 @@ Rectangle {
                 SMenuItem { text: qsTr("Move Earlier in Album"); shortcut: "Ctrl+Left"; enabled: backend.customOrderAvailable; onTriggered: backend.moveInAlbum(-1) }
                 SMenuItem { text: qsTr("Move Later in Album"); shortcut: "Ctrl+Right"; enabled: backend.customOrderAvailable; onTriggered: backend.moveInAlbum(1) }
                 SMenuItem { text: qsTr("Set as Album Cover"); enabled: backend.customOrderAvailable && backend.currentId > 0; onTriggered: backend.setAlbumCover(backend.sourceId, backend.currentId) }
+                SMenuItem { text: qsTr("Remove from Album"); tip: qsTr("Take the selected photos out of the album on show. They stay in the catalog and on disk."); enabled: backend.customOrderAvailable && backend.selectedCount > 0; onTriggered: backend.removeSelectionFromAlbum(backend.sourceId) }
             }
             SMenuItem { text: qsTr("Add to Quick Collection"); tip: qsTr("Add the selection to a temporary collection for gathering photos from different folders."); shortcut: "B"; enabled: backend.currentId > 0; onTriggered: backend.addSelectionToQuickCollection() }
             StyledMenu {
