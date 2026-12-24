@@ -934,6 +934,7 @@ C.ApplicationWindow {
     function keysFor(id, def) { const o = backend.shortcutOverrides[id]; return o !== undefined ? o : def }
     Component.onCompleted: { const d = {}; for (const e of shortcutTable) d[e.id] = e.keys; backend.registerShortcuts(d) }
     function shortcutEnabled(e) {
+        if (shortcutsDialog.visible) return false
         if (!(e.always || !win.typing)) return false
         if (win.libraryBrowsing && e.group !== qsTr("General") && ["grid", "loupe", "next", "previous", "selectAll", "selectNone"].indexOf(e.id) < 0) return false
         if (win.libraryBrowsing && e.id === "export") return false
