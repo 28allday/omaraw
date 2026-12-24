@@ -554,10 +554,19 @@ bool Backend::deleteAlbum(int id) {
 }
 
 void Backend::removeSelectionFromAlbum(int albumId) {
-    if (!albumId) return;
-    if (!m_catalog.removeFromAlbum(albumId, targets(0))) setStatus(tr("Not removed from the album: %1").arg(m_catalog.lastError()));
+    const QVector<int> t = targets(0);
+    if (!albumId || t.isEmpty()) return;
+    if (!m_catalog.removeFromAlbum(albumId, t)) { setStatus(tr("Not removed from the album: %1").arg(m_catalog.lastError())); return; }
+    setStatus(tr("Removed %1 from the album (still in the catalog)").arg(t.size()));
+    if (m_sourceKind == QLatin1String("album") && m_sourceId == albumId) {
+        // Photos no longer on show must not stay selected: the next Delete
+        // would take them out of the catalog.
+        m_selection.clear();
+        m_currentId = 0;
+        refresh();
+        emit selectionChanged();
+    }
     emit catalogChanged();
-    if (m_sourceKind == QLatin1String("album") && m_sourceId == albumId) refresh();
 }
 
 static QString sqlQuote(const QString &s) { QString q = s; q.replace(QLatin1Char('\''), QStringLiteral("''")); return QLatin1Char('\'') + q + QLatin1Char('\''); }
