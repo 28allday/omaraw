@@ -557,7 +557,7 @@ void Backend::removeSelectionFromAlbum(int albumId) {
     if (!albumId) return;
     if (!m_catalog.removeFromAlbum(albumId, targets(0))) setStatus(tr("Not removed from the album: %1").arg(m_catalog.lastError()));
     emit catalogChanged();
-    if (m_sourceKind == QLatin1String("album") && m_sourceId == albumId) refresh();
+    if (m_sourceKind == QLatin1String("album") && m_sourceId == albumId) refresh(true, true);
 }
 
 static QString sqlQuote(const QString &s) { QString q = s; q.replace(QLatin1Char('\''), QStringLiteral("''")); return QLatin1Char('\'') + q + QLatin1Char('\''); }

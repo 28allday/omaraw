@@ -153,7 +153,7 @@ QString Backend::sourceWhere(QVariantList &binds) const {
     return where.isEmpty() ? own : own + QStringLiteral(" AND ") + where;
 }
 
-void Backend::refresh(bool preservePosition) {
+void Backend::refresh(bool preservePosition, bool preferPrevious) {
     if (!m_catalog.isOpen()) { m_browseWhere.clear(); m_browseBinds.clear(); m_model.setIds({}); return; }
     QVariantList binds;
     QString where = sourceWhere(binds);
@@ -177,15 +177,18 @@ void Backend::refresh(bool preservePosition) {
     if (preservePosition && m_currentId && !visible.contains(m_currentId)) {
         // Find the next survivor in the previous order, including when a
         // whole selection was flagged. At the end, use the previous survivor.
+        // After a removal it is the other way round.
         const int row = m_model.rowOf(m_currentId);
         replacement = 0;
+        for (int i = row - 1; preferPrevious && i >= 0 && !replacement; --i)
+            if (visible.contains(m_model.idAt(i))) replacement = m_model.idAt(i);
         for (int i = row + 1; i < m_model.rowCount() && !replacement; ++i)
             if (visible.contains(m_model.idAt(i))) replacement = m_model.idAt(i);
         for (int i = row - 1; i >= 0 && !replacement; --i)
             if (visible.contains(m_model.idAt(i))) replacement = m_model.idAt(i);
         if (!replacement && !ids.isEmpty()) replacement = ids.first();
     }
-    m_model.setIds(ids);
+    m_model.setIds(ids, preservePosition);
     // Drop selection entries that left the view; keep current if visible.
     QSet<int> keep;
     for (int id : ids) if (m_selection.contains(id)) keep.insert(id);
@@ -936,10 +939,8 @@ void Backend::removeSelectionFromCatalog() {
     const QVector<int> t = targets(0);
     if (t.isEmpty()) return;
     if (!m_catalog.removeAssets(t)) { setStatus(tr("Nothing was removed from the catalog: %1").arg(m_catalog.lastError())); return; }
-    m_selection.clear();
-    m_currentId = 0;
     setStatus(tr("Removed %1 from the catalog (files untouched)").arg(t.size()));
-    refresh();
+    refresh(true, true);
     emit selectionChanged();
 }
 
@@ -968,9 +969,7 @@ int Backend::moveSelectionToTrash() {
         if (!m_catalog.removeAssets(gone) && firstError.isEmpty())
             firstError = tr("the catalog could not be updated (%1); the trashed photos show as offline until removed from the catalog").arg(m_catalog.lastError());
     }
-    m_selection.clear();
-    m_currentId = 0;
-    refresh();
+    refresh(true, true);
     emit catalogChanged();
     emit selectionChanged();
     setStatus(firstError.isEmpty() ? tr("Moved %1 photo%2 to the trash").arg(moved).arg(moved == 1 ? "" : "s")
