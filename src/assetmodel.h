@@ -33,7 +33,9 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     // Replace the id list (a new source, filter or sort).
-    void setIds(const QVector<int> &ids);
+    // keepPlace: rows leave and arrive one run at a time where the order of
+    // the rest is unchanged, so the views stay where they are.
+    void setIds(const QVector<int> &ids, bool keepPlace = false);
     const QVector<int> &ids() const { return m_ids; }
     Q_INVOKABLE int idAt(int row) const { return row >= 0 && row < m_ids.size() ? m_ids[row] : 0; }
     Q_INVOKABLE int rowOf(int id) const { return m_rows.value(id, -1); }
@@ -49,6 +51,7 @@ signals:
     void countChanged();
 
 private:
+    bool removeAndInsert(const QVector<int> &ids);
     const AssetRecord &record(int id) const;
     void notifyRows(const QVector<int> &ids, const QList<int> &roles = {});
 
