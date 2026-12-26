@@ -96,7 +96,42 @@ QVariant AssetModel::data(const QModelIndex &index, int role) const {
     }
 }
 
-void AssetModel::setIds(const QVector<int> &ids) {
+bool AssetModel::removeAndInsert(const QVector<int> &ids) {
+    const QSet<int> before(m_ids.cbegin(), m_ids.cend()), after(ids.cbegin(), ids.cend());
+    QVector<int> stayed, staying;
+    for (int id : std::as_const(m_ids)) if (after.contains(id)) stayed << id;
+    for (int id : ids) if (before.contains(id)) staying << id;
+    if (stayed.isEmpty() || stayed != staying) return false;
+    const auto renumber = [this] {
+        m_rows.clear();
+        for (int row = 0; row < m_ids.size(); ++row) m_rows.insert(m_ids[row], row);
+    };
+    for (int last = m_ids.size() - 1; last >= 0; --last) {
+        if (after.contains(m_ids[last])) continue;
+        int first = last;
+        while (first > 0 && !after.contains(m_ids[first - 1])) --first;
+        beginRemoveRows(QModelIndex(), first, last);
+        m_ids.remove(first, last - first + 1);
+        renumber();
+        endRemoveRows();
+        last = first;
+    }
+    for (int first = 0; first < ids.size(); ++first) {
+        if (before.contains(ids[first])) continue;
+        int last = first;
+        while (last + 1 < ids.size() && !before.contains(ids[last + 1])) ++last;
+        beginInsertRows(QModelIndex(), first, last);
+        for (int row = first; row <= last; ++row) m_ids.insert(row, ids[row]);
+        renumber();
+        endInsertRows();
+        first = last;
+    }
+    invalidateAll();
+    emit countChanged();
+    return true;
+}
+
+void AssetModel::setIds(const QVector<int> &ids, bool keepPlace) {
     if (ids == m_ids) {
         // Metadata may have changed, but the same rows need no reset (which
         // destroys delegates, scroll state and pending preview requests).
@@ -116,6 +151,7 @@ void AssetModel::setIds(const QVector<int> &ids) {
         emit countChanged();
         return;
     }
+    if (keepPlace && removeAndInsert(ids)) return;
     beginResetModel();
     m_ids = ids;
     m_rows.clear();

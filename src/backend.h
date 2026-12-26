@@ -645,7 +645,7 @@ private:
     CatalogMaintenance m_maintenance;
     int m_folderListingRequest = 0;
     int m_firstEditChecked = 0;   // giveFirstEdit: the photo already looked at
-    void refresh(bool preservePosition = false);
+    void refresh(bool preservePosition = false, bool preferPrevious = false);
     void refreshAfterCull(int id);
     void refreshCounts();
     void followMovedFile(const QString &from, const QString &to);
