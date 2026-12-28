@@ -102,6 +102,14 @@ bool AssetModel::removeAndInsert(const QVector<int> &ids) {
     for (int id : std::as_const(m_ids)) if (after.contains(id)) stayed << id;
     for (int id : ids) if (before.contains(id)) staying << id;
     if (stayed.isEmpty() || stayed != staying) return false;
+    // Every run renumbers the list and moves the views. Thousands of them, a
+    // scattered selection in a large library, take longer than starting over.
+    const auto runs = [](const QVector<int> &list, const QSet<int> &keep) {
+        qint64 n = 0; bool inside = false;
+        for (int id : list) { const bool changes = !keep.contains(id); n += changes && !inside; inside = changes; }
+        return n;
+    };
+    if ((runs(m_ids, after) + runs(ids, before)) * qMax(m_ids.size(), ids.size()) > 2'000'000) return false;
     const auto renumber = [this] {
         m_rows.clear();
         for (int row = 0; row < m_ids.size(); ++row) m_rows.insert(m_ids[row], row);
