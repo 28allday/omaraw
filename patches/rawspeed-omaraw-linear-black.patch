@@ -1,13 +1,14 @@
 --- a/src/librawspeed/decoders/DngDecoder.cpp
 +++ b/src/librawspeed/decoders/DngDecoder.cpp
-@@ -563,6 +563,43 @@
+@@ -563,6 +563,46 @@
    return mRaw;
  }
  
 +// The common scaling assumes one mosaic plane. Linear RGB files have one black
-+// level for each colour, and leaving them in tints and flattens the picture.
++// level for each colour, or one for all, and leaving them in tints and flattens
++// the picture. Its fast path also covers only the first third of a row here.
 +bool DngDecoder::scalePlanes(const TiffIFD* raw) const {
-+  if (!raw->hasEntry(TiffTag::BLACKLEVEL) || !mRaw->whitePoint)
++  if (!mRaw->whitePoint)
 +    return false;
 +  if (raw->hasEntry(TiffTag::BLACKLEVELREPEATDIM)) {
 +    const TiffEntry* repeat = raw->getEntry(TiffTag::BLACKLEVELREPEATDIM);
@@ -16,14 +17,16 @@
 +        return false;
 +    }
 +  }
-+  const TiffEntry* entry = raw->getEntry(TiffTag::BLACKLEVEL);
-+  if (entry->count != 3)
++  const TiffEntry* entry = raw->hasEntry(TiffTag::BLACKLEVEL)
++                               ? raw->getEntry(TiffTag::BLACKLEVEL)
++                               : nullptr;
++  if (entry && entry->count != 1 && entry->count != 3)
 +    return false;
 +  const auto white = static_cast<float>(*mRaw->whitePoint);
 +  std::array<float, 3> black;
 +  std::array<float, 3> scale;
 +  for (uint32_t c = 0; c < 3; c++) {
-+    black[c] = entry->getFloat(c);
++    black[c] = entry ? entry->getFloat(entry->count == 3 ? c : 0) : 0.0F;
 +    if (!(black[c] >= 0.0F) || black[c] >= white)
 +      return false;
 +    scale[c] = 65535.0F / (white - black[c]);
@@ -44,7 +47,7 @@
  void DngDecoder::handleMetadata(const TiffIFD* raw) {
    // Crop
    if (const Optional<iRectangle2D> aa = parseACTIVEAREA(raw))
-@@ -656,7 +693,8 @@
+@@ -656,7 +696,8 @@
        && !uncorrectedRawValues &&
        raw->hasEntry(TiffTag::OPCODELIST2)) {
      // We must apply black/white scaling
