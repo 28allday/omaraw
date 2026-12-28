@@ -49,10 +49,10 @@ then install:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./omaraw-0.1.0beta13-1-x86_64.pkg.tar.zst
+sudo pacman -U ./omaraw-0.1.0beta14-1-x86_64.pkg.tar.zst
 ```
 
-For ARM, use `omaraw-0.1.0beta13-1-aarch64.pkg.tar.zst` instead. On x86, check
+For ARM, use `omaraw-0.1.0beta14-1-aarch64.pkg.tar.zst` instead. On x86, check
 `pacman -Q openexr`: if the release has a package named for that OpenEXR series,
 use it instead. After installing, pacman warns if the package does not match
 your system's libraries.
